@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import time
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
@@ -17,18 +16,6 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 import crypto
 import ics as ics_tools
 import system_calendar
-from auth import (
-    SESSION_COOKIE,
-    authenticate,
-    clean_nickname,
-    create_account,
-    create_session,
-    current_account,
-    drop_session,
-    initial_of,
-    public_account,
-    update_profile,
-)
 from db import (
     DATA_DIR,
     DEFAULT_SETTINGS,
@@ -181,44 +168,21 @@ def stats() -> dict[str, Any]:
 def serialize_state() -> dict[str, Any]:
     conn = get_db()
     settings = get_settings()
-    account = current_account(request)
-    if account:
-        # Signed in: personal workspace + every shared space this account belongs to.
-        ws_rows = conn.execute(
-            "SELECT DISTINCT w.* FROM workspaces w LEFT JOIN members m ON m.workspace_id=w.id "
-            "WHERE w.type='personal' OR (m.account_id=? AND m.status='active') "
-            "ORDER BY CASE w.type WHEN 'personal' THEN 0 WHEN 'family' THEN 1 ELSE 2 END",
-            (account["id"],),
-        ).fetchall()
-    else:
-        ws_rows = conn.execute(
-            "SELECT * FROM workspaces WHERE type='personal' "
-            "ORDER BY CASE type WHEN 'personal' THEN 0 WHEN 'family' THEN 1 ELSE 2 END"
-        ).fetchall()
-    workspaces = [workspace_out(r, account) for r in ws_rows]
-    if account:
-        user = {
-            "id": account["id"],
-            "name": account["nickname"],
-            "email": account["email"],
-            "initial": account["initial"],
-        }
-    else:
-        user = {
-            "id": "local",
-            "name": settings["user_name"],
-            "email": settings["user_email"],
-            "initial": settings["user_initial"],
-        }
+    user = {
+        "id": "local",
+        "name": settings["user_name"],
+        "email": settings["user_email"],
+        "initial": settings["user_initial"],
+    }
     return {
         "version": APP_VERSION,
         "server_time": datetime.now().isoformat(timespec="seconds"),
         "today": today_str(),
         "user": user,
-        "account": public_account(account) if account else None,
-        "signed_in": bool(account),
         "settings": settings,
-        "workspaces": workspaces,
+        "workspaces": rowsdict(conn.execute(
+            "SELECT * FROM workspaces WHERE type='personal' ORDER BY created_at"
+        ).fetchall()),
         "calendars": rowsdict(conn.execute("SELECT * FROM calendars ORDER BY created_at").fetchall()),
         "events": [event_out(r) for r in conn.execute("SELECT * FROM events ORDER BY start_at").fetchall()],
         "tasks": [task_out(r) for r in conn.execute("SELECT * FROM tasks ORDER BY CASE status WHEN 'done' THEN 1 ELSE 0 END, due_at IS NULL, due_at").fetchall()],
@@ -1405,98 +1369,21 @@ def ai_history():
 
 
 # ---------------------------------------------------------------------------
-# Account: optional for everything; AI is fully BYOK
+# Mobile app distribution
 # ---------------------------------------------------------------------------
-
-
-def set_session_cookie(response, token: str) -> None:
-    response.set_cookie(
-        SESSION_COOKIE,
-        token,
-        max_age=30 * 24 * 3600,
-        httponly=True,
-        samesite="Lax",
-        path="/",
-    )
-
-
-@app.route("/api/account/session")
-def account_session():
-    account = current_account(request)
-    return jsonify({
-        "signed_in": bool(account),
-        "account": public_account(account) if account else None,
-        "official": {"enabled": False, "removed": True},
-    })
-
-
-@app.route("/api/account/register", methods=["POST"])
-def account_register():
-    data = request.get_json(force=True) or {}
-    account = create_account(
-        data.get("email", ""),
-        data.get("password", ""),
-        data.get("nickname", ""),
-    )
-    token = create_session(account["id"])
-    audit("account.register", {"id": account["id"], "email": account["email"]})
-    response = jsonify({
-        "signed_in": True,
-        "account": public_account(account),
-        "official": {"enabled": False, "removed": True},
-    })
-    set_session_cookie(response, token)
-    return response, 201
-
-
-@app.route("/api/account/login", methods=["POST"])
-def account_login():
-    data = request.get_json(force=True) or {}
-    account = authenticate(data.get("email", ""), data.get("password", ""))
-    if not account:
-        return jsonify({"error": "邮箱或密码不正确"}), 401
-    token = create_session(account["id"])
-    audit("account.login", {"id": account["id"]})
-    response = jsonify({
-        "signed_in": True,
-        "account": public_account(account),
-        "official": {"enabled": False, "removed": True},
-    })
-    set_session_cookie(response, token)
-    return response
-
-
-@app.route("/api/account/logout", methods=["POST"])
-def account_logout():
-    drop_session(request.cookies.get(SESSION_COOKIE) or "")
-    audit("account.logout", {})
-    response = jsonify({"signed_in": False, "account": None, "official": {"enabled": False, "removed": True}})
-    response.delete_cookie(SESSION_COOKIE, path="/")
-    return response
-
-
-@app.route("/api/account/profile", methods=["PATCH"])
-def account_profile():
-    account = current_account(request)
-    if not account:
-        return jsonify({"error": "请先登录"}), 401
-    data = request.get_json(force=True) or {}
-    updated = update_profile(account["id"], data)
-    audit("account.profile", {"id": account["id"]})
-    return jsonify({"signed_in": True, "account": public_account(updated), "official": {"enabled": False, "removed": True}})
 
 
 @app.route("/api/profile", methods=["PATCH"])
 def local_profile():
-    """Guest profile: stored on this deployment, no account required."""
+    """Profile is stored locally per-device; no account system."""
     data = request.get_json(force=True) or {}
     patch: dict[str, Any] = {}
     if "name" in data:
-        name = clean_nickname(data.get("name"), "")
+        name = str(data.get("name") or "").strip()[:40]
         if not name:
             raise ValueError("请填写昵称")
         patch["user_name"] = name
-        patch["user_initial"] = clean_nickname(data.get("initial"), "") or initial_of(name)
+        patch["user_initial"] = name[-1:]
     if "email" in data:
         email = str(data.get("email") or "").strip()
         if email and "@" not in email:
@@ -1509,188 +1396,6 @@ def local_profile():
     set_settings(patch)
     audit("profile.local", {"keys": list(patch)})
     return jsonify({"user": serialize_state()["user"], "settings": get_settings()})
-
-
-# ---------------------------------------------------------------------------
-# Family / shared workspaces: invite codes + joining (login required)
-# ---------------------------------------------------------------------------
-
-INVITE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"  # no 0/O/1/I/L: easy to read aloud
-
-
-def _ws_member_ids(ws_id: str) -> set[str]:
-    return {
-        r["account_id"]
-        for r in get_db().execute(
-            "SELECT account_id FROM members WHERE workspace_id=? AND status='active'", (ws_id,)
-        ).fetchall()
-    }
-
-
-def _generate_invite_code() -> str:
-    for _ in range(50):
-        code = "".join(secrets.choice(INVITE_ALPHABET) for _ in range(6))
-        if not get_db().execute("SELECT 1 FROM workspaces WHERE invite_code=?", (code,)).fetchone():
-            return code
-    raise ValueError("邀请码生成失败，请重试")
-
-
-def require_account() -> dict[str, Any]:
-    account = current_account(request)
-    if not account:
-        raise ValueError("请先登录后再使用家庭空间")
-    return account
-
-
-def workspace_out(row: dict[str, Any], account: dict[str, Any] | None = None) -> dict[str, Any]:
-    item = dict(row)
-    members = rowsdict(get_db().execute(
-        "SELECT * FROM members WHERE workspace_id=? AND status='active' ORDER BY created_at", (item["id"],)
-    ).fetchall())
-    item["members"] = members
-    item["is_owner"] = bool(account and item.get("owner_id") == account["id"])
-    if item["is_owner"]:
-        item["invite_code"] = item.get("invite_code")
-    else:
-        # Only the owner may see (and rotate) the invite code.
-        item.pop("invite_code", None)
-    return item
-
-
-@app.route("/api/workspaces", methods=["POST"])
-def create_workspace():
-    account = require_account()
-    data = request.get_json(force=True) or {}
-    name = clean_text(data.get("name"), 40)
-    if not name:
-        raise ValueError("请填写空间名称")
-    ws_type = data.get("type") if data.get("type") in ("family", "work") else "family"
-    color = clean_text(data.get("color"), 16) or ("#0f766e" if ws_type == "family" else "#b45309")
-    code = _generate_invite_code()
-    ws_id = new_id("ws")
-    with tx() as c:
-        c.execute(
-            "INSERT INTO workspaces(id,name,type,color,owner_id,invite_code,created_at) VALUES(?,?,?,?,?,?,?)",
-            (ws_id, name, ws_type, color, account["id"], code, now_iso()),
-        )
-        c.execute(
-            "INSERT INTO members(id,workspace_id,name,initial,role,status,color,account_id,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
-            (new_id("mem"), ws_id, account["nickname"], account["initial"], "owner", "active",
-             "#2b52cc", account["id"], now_iso()),
-        )
-        c.execute(
-            "INSERT INTO calendars(id,workspace_id,name,color,source,readonly,visible,is_default,sync_mode,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (new_id("cal"), ws_id, f"{name}共享", color, "app", 0, 1, 1, "two_way", now_iso()),
-        )
-    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
-    audit("workspace.create", {"id": ws_id, "type": ws_type})
-    return jsonify({"workspace": workspace_out(dict(row), account)}), 201
-
-
-@app.route("/api/workspaces/join", methods=["POST"])
-def join_workspace():
-    account = require_account()
-    data = request.get_json(force=True) or {}
-    code = clean_text(data.get("code"), 10).upper().replace(" ", "")
-    if len(code) != 6:
-        raise ValueError("请输入 6 位家庭码")
-    row = get_db().execute("SELECT * FROM workspaces WHERE invite_code=?", (code,)).fetchone()
-    if not row:
-        raise ValueError("家庭码不存在，请核对后重试")
-    existing = get_db().execute(
-        "SELECT * FROM members WHERE workspace_id=? AND account_id=?", (row["id"], account["id"])
-    ).fetchone()
-    if existing:
-        if existing["status"] == "active":
-            raise ValueError("你已在该空间中")
-        with tx() as c:
-            c.execute("UPDATE members SET status='active' WHERE id=?", (existing["id"],))
-    else:
-        with tx() as c:
-            c.execute(
-                "INSERT INTO members(id,workspace_id,name,initial,role,status,color,account_id,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (new_id("mem"), row["id"], account["nickname"], account["initial"], "member", "active",
-                 "#64748b", account["id"], now_iso()),
-            )
-    audit("workspace.join", {"workspace_id": row["id"]})
-    return jsonify({"workspace": workspace_out(dict(row), account)})
-
-
-@app.route("/api/workspaces/<ws_id>/invite", methods=["POST"])
-def regenerate_invite(ws_id: str):
-    account = require_account()
-    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
-    if not row:
-        abort(404)
-    if row["owner_id"] != account["id"]:
-        return jsonify({"error": "只有空间创建者可以重新生成家庭码"}), 403
-    code = _generate_invite_code()
-    with tx() as c:
-        c.execute("UPDATE workspaces SET invite_code=? WHERE id=?", (code, ws_id))
-    audit("workspace.invite.rotate", {"workspace_id": ws_id})
-    return jsonify({"invite_code": code})
-
-
-@app.route("/api/workspaces/<ws_id>/leave", methods=["POST"])
-def leave_workspace(ws_id: str):
-    account = require_account()
-    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
-    if not row:
-        abort(404)
-    if row["owner_id"] == account["id"]:
-        raise ValueError("创建者不能退出自己的空间；可删除空间或转让后退出")
-    with tx() as c:
-        c.execute(
-            "UPDATE members SET status='left' WHERE workspace_id=? AND account_id=?",
-            (ws_id, account["id"]),
-        )
-    audit("workspace.leave", {"workspace_id": ws_id})
-    return jsonify({"ok": True})
-
-
-@app.route("/api/workspaces/<ws_id>", methods=["DELETE"])
-def delete_workspace(ws_id: str):
-    account = require_account()
-    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
-    if not row:
-        abort(404)
-    if row["owner_id"] != account["id"]:
-        return jsonify({"error": "只有空间创建者可以删除空间"}), 403
-    if row["type"] == "personal":
-        raise ValueError("个人空间不能删除")
-    with tx() as c:
-        c.execute("DELETE FROM members WHERE workspace_id=?", (ws_id,))
-        c.execute("DELETE FROM calendars WHERE workspace_id=?", (ws_id,))
-        c.execute("DELETE FROM workspaces WHERE id=?", (ws_id,))
-    audit("workspace.delete", {"workspace_id": ws_id})
-    return jsonify({"ok": True})
-
-
-@app.route("/api/workspaces/<ws_id>/members/<mid>", methods=["DELETE"])
-def remove_member(ws_id: str, mid: str):
-    account = require_account()
-    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
-    if not row:
-        abort(404)
-    if row["owner_id"] != account["id"]:
-        return jsonify({"error": "只有空间创建者可以移除成员"}), 403
-    member = get_db().execute("SELECT * FROM members WHERE id=? AND workspace_id=?", (mid, ws_id)).fetchone()
-    if not member:
-        abort(404)
-    if member["role"] == "owner":
-        raise ValueError("不能移除空间创建者")
-    with tx() as c:
-        c.execute("UPDATE members SET status='left' WHERE id=?", (mid,))
-    audit("workspace.member.remove", {"workspace_id": ws_id, "member_id": mid})
-    return jsonify({"ok": True})
-
-
-# ---------------------------------------------------------------------------
-# Mobile app distribution
-# ---------------------------------------------------------------------------
 # App updates ship exclusively through GitHub Releases:
 #   https://github.com/Miku10/SmartSchedule/releases
 # The server deliberately exposes no version manifest or APK download, so there

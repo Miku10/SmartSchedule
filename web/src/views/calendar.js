@@ -1,4 +1,4 @@
-﻿/* Calendar view: month / week / day, filters, drag-to-reschedule. */
+/* Calendar view: month / week / day, filters, drag-to-reschedule. */
 
 import { icon } from "../icons.js";
 import {
@@ -18,7 +18,7 @@ import {
   ymd,
   ymdhm,
 } from "../utils.js";
-import { eventsForDay, isVisibleEvent, settings, state, workspace, workspaceColor, workspaces, calendars, toggleFilter, updateEvent } from "../store.js";
+import { eventsForDay, isVisibleEvent, saveLocal, settings, state, workspace, workspaceColor, workspaces, calendars, toggleFilter, updateEvent } from "../store.js";
 import { layoutDay } from "../layout.js";
 import { openEventEditor } from "../components/eventEditor.js";
 import { openSheet } from "../ui.js";
@@ -367,7 +367,7 @@ function openFilterSheet() {
           const cal = calendars().find((c) => c.id === btn.dataset.fc);
           if (cal) {
             cal.visible = on ? 1 : 0;
-            fetch(`/api/state`); // visibility is local-only for now
+            saveLocal();
           }
         });
       });

@@ -127,8 +127,45 @@ export function updateRepo() {
   return "Miku10/SmartSchedule";
 }
 
-/** Latest release from the public GitHub API; null when unreachable. */
+/**
+ * Latest release info from GitHub. Primary path is the Service Worker proxy
+ * (/github-update/latest) — SW fetch is not subject to CORS or the
+ * unauthenticated API rate limit. Falls back to the API, then to direct HTML
+ * parsing if SW is unavailable.
+ */
 export async function checkAppVersion() {
+  const viaSw = await checkAppVersionViaSw();
+  if (viaSw) return viaSw;
+  const apiResult = await checkAppVersionApi();
+  if (apiResult) return apiResult;
+  return checkAppVersionHtml();
+}
+
+async function checkAppVersionViaSw() {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return null;
+  try {
+    const controller = await navigator.serviceWorker.ready;
+    const resp = await fetch("/github-update/latest?repo=" + encodeURIComponent("Miku10/SmartSchedule"), {
+      headers: { Accept: "application/json" },
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data.version_name || !data.apk_url) return null;
+    return {
+      version_name: data.version_name,
+      version_code: Number(data.version_code) || versionCodeOf(data.version_name),
+      notes: "",
+      size: 0,
+      apk_url: data.apk_url,
+      published_at: "",
+      source: "github",
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function checkAppVersionApi() {
   try {
     const resp = await fetch("https://api.github.com/repos/Miku10/SmartSchedule/releases/latest", {
       headers: { Accept: "application/vnd.github+json" },
@@ -147,6 +184,35 @@ export async function checkAppVersion() {
       size: apk.size || 0,
       apk_url: apk.browser_download_url || "",
       published_at: json.published_at || "",
+      source: "github",
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fallback: follow the /releases/latest redirect and parse the tag + APK link
+ * from the HTML. GitHub's HTML pages are not rate-limited like the API.
+ */
+async function checkAppVersionHtml() {
+  try {
+    const resp = await fetch("https://github.com/Miku10/SmartSchedule/releases/latest", { redirect: "follow" });
+    if (!resp.ok || !resp.url) return null;
+    const html = await resp.text();
+    const tagMatch = resp.url.match(/releases\/tag\/(v[\d.]+)/i);
+    const version = (tagMatch ? tagMatch[1] : "").replace(/^v/i, "");
+    if (!version) return null;
+    const apkMatch = html.match(/href="([^"]+\/releases\/download\/[^"]+\.apk[^"]*)"/i);
+    const apkUrl = apkMatch ? apkMatch[1] : "";
+    if (!apkUrl) return null;
+    return {
+      version_name: version,
+      version_code: versionCodeOf(version),
+      notes: "",
+      size: 0,
+      apk_url: apkUrl,
+      published_at: "",
       source: "github",
     };
   } catch {

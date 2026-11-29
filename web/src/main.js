@@ -12,6 +12,7 @@ import {
 import {
   loadState,
   openTasks,
+  refreshDeviceCalendar,
   settings,
   state,
   subscribe,
@@ -185,43 +186,43 @@ function openSearch() {
       setTimeout(() => input.focus(), 150);
       let timer;
       const run = async () => {
-        const q = input.value.trim();
+        const q = input.value.trim().toLowerCase();
         if (!q) {
           results.innerHTML = `<p class="tiny muted center" style="margin-top:24px">输入关键词开始搜索</p>`;
           return;
         }
-        try {
-          const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`).then((r) => r.json());
-          const parts = [];
-          if (res.events?.length) {
-            parts.push(`<div class="section-head" style="margin-top:4px"><h2>日程</h2><span class="count">${res.events.length}</span></div>`);
-            parts.push(
-              res.events
-                .slice(0, 6)
-                .map(
-                  (ev) => `<div class="row tap" data-ev="${ev.id}"><div class="grow"><div class="title" style="font-size:14px">${escapeHtml(ev.title)}</div>
+        const matchesEvents = (state.data?.events || []).filter((e) =>
+          [e.title, e.description, e.location].some((f) => (f || "").toLowerCase().includes(q)),
+        );
+        const matchesTasks = (state.data?.tasks || []).filter((t) =>
+          [t.title, t.notes, t.project].some((f) => (f || "").toLowerCase().includes(q)),
+        );
+        const parts = [];
+        if (matchesEvents.length) {
+          parts.push(`<div class="section-head" style="margin-top:4px"><h2>日程</h2><span class="count">${matchesEvents.length}</span></div>`);
+          parts.push(
+            matchesEvents
+              .slice(0, 6)
+              .map(
+                (ev) => `<div class="row tap" data-ev="${ev.id}"><div class="grow"><div class="title" style="font-size:14px">${escapeHtml(ev.title)}</div>
                     <div class="meta">${escapeHtml(ev.start_at.replace("T", " ").slice(5, 16))}${ev.location ? ` · ${escapeHtml(ev.location)}` : ""}</div></div>${icon("chevron", 15, "chev")}</div>`,
-                )
-                .join(""),
-            );
-          }
-          if (res.tasks?.length) {
-            parts.push(`<div class="section-head" style="margin-top:12px"><h2>待办</h2><span class="count">${res.tasks.length}</span></div>`);
-            parts.push(
-              res.tasks
-                .slice(0, 6)
-                .map(
-                  (t) => `<div class="row tap" data-tk="${t.id}"><div class="grow"><div class="title" style="font-size:14px">${escapeHtml(t.title)}</div>
+              )
+              .join(""),
+          );
+        }
+        if (matchesTasks.length) {
+          parts.push(`<div class="section-head" style="margin-top:12px"><h2>待办</h2><span class="count">${matchesTasks.length}</span></div>`);
+          parts.push(
+            matchesTasks
+              .slice(0, 6)
+              .map(
+                (t) => `<div class="row tap" data-tk="${t.id}"><div class="grow"><div class="title" style="font-size:14px">${escapeHtml(t.title)}</div>
                     <div class="meta">${t.status === "done" ? "已完成" : t.due_at ? `截止 ${escapeHtml(t.due_at.replace("T", " ").slice(5, 16))}` : "无日期"}</div></div>${icon("chevron", 15, "chev")}</div>`,
-                )
-                .join(""),
-            );
-          }
-          if (res.members?.length) {
-            parts.push(`<div class="section-head" style="margin-top:12px"><h2>成员</h2></div>`);
-            parts.push(res.members.map((m) => `<div class="row"><div class="grow"><div class="title" style="font-size:14px">${escapeHtml(m.name)}</div><div class="meta">${escapeHtml(m.role)}</div></div></div>`).join(""));
-          }
-          results.innerHTML = parts.length ? `<div class="card" style="padding:4px 14px">${parts.join("")}</div>` : `<p class="tiny muted center" style="margin-top:24px">没有找到匹配结果</p>`;
+              )
+              .join(""),
+          );
+        }
+        results.innerHTML = parts.length ? `<div class="card" style="padding:4px 14px">${parts.join("")}</div>` : `<p class="tiny muted center" style="margin-top:24px">没有找到匹配结果</p>`;
           results.querySelectorAll("[data-ev]").forEach((el) =>
             el.addEventListener("click", () => {
               const ev = state.data.events.find((e) => e.id === el.dataset.ev);
@@ -236,9 +237,6 @@ function openSearch() {
               if (t) openTaskEditor({ task: t });
             }),
           );
-        } catch {
-          results.innerHTML = `<p class="tiny muted center" style="margin-top:24px">搜索失败，请重试</p>`;
-        }
       };
       input.addEventListener("input", () => {
         clearTimeout(timer);
@@ -258,20 +256,14 @@ async function boot() {
     if (state.ready) render();
     else updateChrome();
   });
-  try {
-    await loadState();
-  } catch {
-    document.querySelector("[data-scroll]").innerHTML = `
-      <div class="card" style="margin-top:20px;text-align:center;padding:26px">
-        ${icon("cloud", 30)}
-        <p style="margin-top:10px;font-weight:600">无法连接服务</p>
-        <p class="tiny muted" style="margin-top:6px">请检查网络后重试</p>
-        <button class="btn primary" style="margin-top:14px" onclick="location.reload()">重新加载</button>
-      </div>`;
-  }
-  // Refresh stats quietly when the tab regains focus.
+  // All data is local — no network dependency, no error path.
+  loadState();
+  // Refresh device calendar quietly when the app regains focus.
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadState({ silent: true }).then(() => render()).catch(() => {});
+    if (!document.hidden) {
+      refreshDeviceCalendar({ silent: true });
+      render();
+    }
   });
   // Local reminder scheduling (device notifications, best-effort).
   setInterval(checkReminders, 60000);
@@ -301,11 +293,7 @@ function checkReminders() {
 
 window.addEventListener("DOMContentLoaded", boot);
 
-const canUseSW =
-  "serviceWorker" in navigator &&
-  (location.protocol === "https:" ||
-    location.hostname === "localhost" ||
-    location.hostname === "127.0.0.1");
+const canUseSW = "serviceWorker" in navigator;
 if (canUseSW) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js").catch(() => {});

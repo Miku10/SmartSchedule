@@ -1,6 +1,12 @@
-/* Central app state: server snapshot, filters, and mutation helpers. */
+/* Central app state: entirely local.
+ *
+ * Personal data (events, tasks, settings, AI providers, profile) lives in
+ * localStorage. No server is required: the app boots offline and every edit is
+ * written locally immediately. AI scheduling runs in the browser — against
+ * the user's own configured providers, or the built-in local planner.
+ */
 
-import { api, toast, today, uid, ymdhm, parseDate } from "./utils.js";
+import { uid, ymdhm, parseDate } from "./utils.js";
 import {
   deviceCalendars as nativeDeviceCalendars,
   hasCalendarPermission,
@@ -10,6 +16,8 @@ import {
   scheduleNativeReminder,
   cancelNativeReminder,
 } from "./native.js";
+import { buildPlan } from "./planner.js";
+import { requestPlanFromProvider, testProvider } from "./aiClient.js";
 
 export const state = {
   ready: false,
@@ -27,38 +35,477 @@ export const state = {
   deviceCalendarError: null,
 };
 
-const listeners = new Set();
-
-export function subscribe(fn) {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
+function today() {
+  return ymdhm(new Date()).slice(0, 10);
 }
 
-export function emit(reason = "") {
-  for (const fn of listeners) fn(reason);
-}
+/* ------------------------------ persistence ------------------------------ */
 
-export async function loadState({ silent = false } = {}) {
+const KEY = "ssa.v2";
+
+function loadCache() {
   try {
-    const data = await api("/api/state");
-    state.data = data;
-    state.ready = true;
-    state.offline = false;
-    if (!silent) emit("state");
-    return data;
-  } catch (err) {
-    state.offline = true;
-    if (!silent) {
-      toast(`无法连接服务器：${err.message}`, { type: "err" });
-      emit("state");
-    }
-    throw err;
-  } finally {
-    refreshDeviceCalendar();
+    const raw = localStorage.getItem(KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
   }
 }
 
-/* --------------------------- device calendar --------------------------- */
+function saveCache(data) {
+  const cache = {
+    events: data.events || [],
+    tasks: data.tasks || [],
+    settings: data.settings || {},
+    providers: data.providers || [],
+    connections: data.connections || [],
+    calendars: data.calendars || [],
+    workspaces: data.workspaces || [],
+    user: data.user,
+    saved_at: new Date().toISOString(),
+  };
+  try {
+    localStorage.setItem(KEY, JSON.stringify(cache));
+  } catch {
+    try {
+      cache.events = cache.events.slice(0, 300);
+      localStorage.setItem(KEY, JSON.stringify(cache));
+    } catch {
+      /* give up quietly */
+    }
+  }
+}
+
+function defaultState() {
+  return {
+    version: "local",
+    server_time: new Date().toISOString(),
+    today: today(),
+    user: { id: "local", name: "我", email: "", initial: "我" },
+    settings: {},
+    workspaces: [{ id: "ws_personal", name: "个人", type: "personal", color: "#2b52cc" }],
+    calendars: [
+      { id: "cal_personal", workspace_id: "ws_personal", name: "我的日历", color: "#2b52cc", source: "app", readonly: 0, visible: 1 },
+    ],
+    events: [],
+    tasks: [],
+    providers: [],
+    connections: [],
+    official: { removed: true },
+    stats: {},
+    notifications: [],
+  };
+}
+
+/** Load personal data from localStorage. Falls back to an empty-but-usable state. */
+export function loadState({ silent = false } = {}) {
+  const cached = loadCache();
+  if (cached) {
+    state.data = {
+      ...defaultState(),
+      ...cached,
+      settings: { ...defaultState().settings, ...cached.settings },
+      events: cached.events || [],
+      tasks: cached.tasks || [],
+    };
+    state.ready = true;
+    state.offline = false;
+    if (!silent) emit("state");
+    return state.data;
+  }
+  state.data = defaultState();
+  state.ready = true;
+  state.offline = false;
+  saveCache(state.data);
+  if (!silent) emit("state");
+  return state.data;
+}
+
+/** Persist the current personal data to localStorage. */
+export function saveLocal() {
+  if (!state.data) return;
+  saveCache(state.data);
+}
+
+/* ------------------------------ selectors ------------------------------ */
+
+export function events() {
+  const base = state.data?.events || [];
+  const device = state.deviceEvents || [];
+  return device.length ? [...base, ...device] : base;
+}
+
+export function tasks() {
+  const todayKey = new Date().toISOString().slice(0, 10);
+  return (state.data?.tasks || []).map((t) => ({
+    ...t,
+    overdue: !!t.due_at && t.status !== "done" && t.due_at.slice(0, 10) < todayKey,
+  }));
+}
+
+export function openTasks() {
+  return tasks().filter((t) => t.status !== "done");
+}
+
+export function tasksDueOn(dayKey) {
+  return tasks().filter((t) => t.due_at && t.due_at.slice(0, 10) === dayKey && t.status !== "done");
+}
+
+export function settings() {
+  return state.data?.settings || {};
+}
+
+export function providers() {
+  return state.data?.providers || [];
+}
+
+export function providerById(id) {
+  return providers().find((p) => p.id === id);
+}
+
+export function defaultProvider() {
+  const list = providers();
+  return list.find((p) => p.is_default) || list[0] || null;
+}
+
+export function calendars() {
+  return state.data?.calendars || [];
+}
+
+export function calendar(id) {
+  return calendars().find((c) => c.id === id);
+}
+
+export function workspaces() {
+  return state.data?.workspaces || [];
+}
+
+export function workspace(id) {
+  return workspaces().find((w) => w.id === id);
+}
+
+export function connections() {
+  return state.data?.connections || [];
+}
+
+export function notifications() {
+  return state.data?.notifications || [];
+}
+
+export function user() {
+  return state.data?.user || { id: "local", name: "我", email: "", initial: "我" };
+}
+
+export function unreadCount() {
+  return notifications().filter((n) => !n.read).length;
+}
+
+export function activeWorkspaces() {
+  const set = state.filters.workspaces;
+  if (!set || set.size === 0) return workspaces().map((w) => w.id);
+  return [...set];
+}
+
+export function activeCalendars() {
+  const set = state.filters.calendars;
+  const all = calendars().filter((c) => c.visible);
+  const base = set && set.size ? all.filter((c) => set.has(c.id)) : all;
+  return base.map((c) => c.id);
+}
+
+export function isVisibleEvent(ev) {
+  const wss = activeWorkspaces();
+  const cals = activeCalendars();
+  if (wss.length && !wss.includes(ev.workspace_id)) return false;
+  if (cals.length && !cals.includes(ev.calendar_id)) return false;
+  return true;
+}
+
+/** All events visible for a given calendar day, expanding recurrences. */
+export function eventsForDay(dayKey) {
+  const day = new Date(dayKey + "T00:00:00");
+  const next = new Date(day);
+  next.setDate(next.getDate() + 1);
+  const nextKey = next.toISOString().slice(0, 10);
+  const out = [];
+  for (const ev of events()) {
+    if (!isVisibleEvent(ev)) continue;
+    if (ev.recurrence?.freq) {
+      let start = new Date(ev.start_at);
+      const end = new Date(ev.end_at);
+      const freq = ev.recurrence.freq;
+      const interval = ev.recurrence.interval || 1;
+      for (let i = 0; i < 60; i += 1) {
+        const s = new Date(start.getTime() + i * 86400000 * interval);
+        if (s > next) break;
+        if (s >= day && s < next) {
+          out.push({ ...ev, start_at: fmtDate(s), end_at: fmtDate(new Date(s.getTime() + (end - start))) });
+        }
+      }
+    } else if ((ev.start_at || "").slice(0, 10) === dayKey) {
+      out.push(ev);
+    }
+  }
+  return out.sort((a, b) => (a.start_at || "").localeCompare(b.start_at || ""));
+}
+
+export function toggleFilter(kind, id) {
+  const set = state.filters[kind];
+  if (!set) return;
+  if (set.has(id)) set.delete(id);
+  else set.add(id);
+}
+
+export function workspaceColor(id) {
+  return workspace(id)?.color || "#2b52cc";
+}
+
+function fmtDate(d) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/* ------------------------------ mutations ------------------------------ */
+
+export function saveSettings(patch) {
+  state.data.settings = { ...state.data.settings, ...patch };
+  saveLocal();
+  emit("settings");
+  return state.data.settings;
+}
+
+export function createEvent(payload) {
+  const event = {
+    id: uid("ev"),
+    workspace_id: payload.workspace_id || "ws_personal",
+    calendar_id: payload.calendar_id || "cal_personal",
+    title: payload.title,
+    description: payload.description || "",
+    location: payload.location || "",
+    start_at: payload.start_at,
+    end_at: payload.end_at,
+    all_day: !!payload.all_day,
+    timezone: payload.timezone || "Asia/Shanghai",
+    recurrence: payload.recurrence || null,
+    reminder_minutes: payload.reminder_minutes ?? 10,
+    priority: payload.priority || "normal",
+    busy_status: payload.busy_status || "busy",
+    visibility: payload.visibility || "default",
+    attendees: payload.attendees || [],
+    color: payload.color,
+    read_only: 0,
+    task_id: payload.task_id,
+    exdates: [],
+    created_at: ymdhm(new Date()),
+    updated_at: ymdhm(new Date()),
+  };
+  state.data.events.push(event);
+  state.data.events.sort((a, b) => (a.start_at || "").localeCompare(b.start_at || ""));
+  saveLocal();
+  scheduleReminder(event);
+  emit("events");
+  return event;
+}
+
+export function updateEvent(id, payload) {
+  const idx = state.data.events.findIndex((e) => e.id === id);
+  if (idx < 0) throw new Error("日程不存在");
+  const prev = state.data.events[idx];
+  state.data.events[idx] = { ...prev, ...payload, id, updated_at: ymdhm(new Date()) };
+  state.data.events.sort((a, b) => (a.start_at || "").localeCompare(b.start_at || ""));
+  saveLocal();
+  cancelReminder(prev);
+  scheduleReminder(state.data.events[idx]);
+  emit("events");
+  return state.data.events[idx];
+}
+
+export function deleteEvent(id, scope = "all", occurrence = null) {
+  const ev = state.data.events.find((e) => e.id === id);
+  if (!ev) return;
+  cancelReminder(ev);
+  if (scope === "single" && occurrence && ev) {
+    ev.exdates = [...(ev.exdates || []), occurrence.slice(0, 10)];
+    saveLocal();
+    emit("events");
+    return;
+  }
+  state.data.events = state.data.events.filter((e) => e.id !== id);
+  saveLocal();
+  emit("events");
+}
+
+export function duplicateEvent(id) {
+  const src = state.data.events.find((e) => e.id === id);
+  if (!src) throw new Error("日程不存在");
+  const copy = { ...src, id: uid("ev"), start_at: shiftDay(src.start_at, 1), end_at: shiftDay(src.end_at, 1), created_at: ymdhm(new Date()), updated_at: ymdhm(new Date()) };
+  state.data.events.push(copy);
+  state.data.events.sort((a, b) => (a.start_at || "").localeCompare(b.start_at || ""));
+  saveLocal();
+  emit("events");
+  return copy;
+}
+
+export function createTask(payload) {
+  const task = {
+    id: uid("tk"),
+    workspace_id: payload.workspace_id || "ws_personal",
+    title: payload.title,
+    notes: payload.notes || "",
+    due_at: payload.due_at || null,
+    estimated_minutes: payload.estimated_minutes || 30,
+    priority: payload.priority || "normal",
+    status: "open",
+    tags: payload.tags || [],
+    checklist: payload.checklist || [],
+    project: payload.project || "",
+    created_at: ymdhm(new Date()),
+    updated_at: ymdhm(new Date()),
+  };
+  state.data.tasks.unshift(task);
+  saveLocal();
+  emit("tasks");
+  return task;
+}
+
+export function updateTask(id, payload) {
+  const idx = state.data.tasks.findIndex((t) => t.id === id);
+  if (idx < 0) throw new Error("待办不存在");
+  state.data.tasks[idx] = { ...state.data.tasks[idx], ...payload, id, updated_at: ymdhm(new Date()) };
+  saveLocal();
+  emit("tasks");
+  return state.data.tasks[idx];
+}
+
+export function deleteTask(id) {
+  state.data.tasks = state.data.tasks.filter((t) => t.id !== id);
+  saveLocal();
+  emit("tasks");
+}
+
+export function completeTask(id, done = true) {
+  const idx = state.data.tasks.findIndex((t) => t.id === id);
+  if (idx < 0) return;
+  const task = state.data.tasks[idx];
+  state.data.tasks[idx] = {
+    ...task,
+    status: done ? "done" : "open",
+    completed_at: done ? ymdhm(new Date()) : null,
+    updated_at: ymdhm(new Date()),
+  };
+  saveLocal();
+  emit("tasks");
+  return state.data.tasks[idx];
+}
+
+export function createProvider(payload) {
+  const provider = {
+    id: uid("prov"),
+    name: payload.name || "自定义服务",
+    provider_type: payload.provider_type || "openai",
+    base_url: (payload.base_url || "").replace(/\/+$/, ""),
+    model: payload.model,
+    api_key: payload.api_key || "",
+    is_default: payload.is_default ?? providers().length === 0,
+    temperature: payload.temperature ?? 0.3,
+    max_tokens: payload.max_tokens ?? 1200,
+    timeout: payload.timeout ?? 45,
+    created_at: ymdhm(new Date()),
+    last_test_at: null,
+    last_test_ok: null,
+  };
+  state.data.providers.unshift(provider);
+  saveLocal();
+  emit("providers");
+  return provider;
+}
+
+export function updateProvider(id, payload) {
+  const idx = state.data.providers.findIndex((p) => p.id === id);
+  if (idx < 0) throw new Error("配置不存在");
+  const prev = state.data.providers[idx];
+  state.data.providers[idx] = { ...prev, ...payload, id };
+  saveLocal();
+  emit("providers");
+  return state.data.providers[idx];
+}
+
+export function deleteProvider(id) {
+  state.data.providers = state.data.providers.filter((p) => p.id !== id);
+  if (!state.data.providers.some((p) => p.is_default)) {
+    const first = state.data.providers[0];
+    if (first) first.is_default = true;
+  }
+  saveLocal();
+  emit("providers");
+}
+
+/* ------------------------------ scheduling ------------------------------ */
+
+export async function requestPlan(payload) {
+  state.planLoading = true;
+  emit("plan");
+  try {
+    const provider = defaultProvider();
+    const local = buildPlan(payload.prompt, payload, events(), { parsed: parsePromptLocal(payload.prompt) });
+    if (provider && provider.api_key) {
+      try {
+        const llmPlan = await requestPlanFromProvider(
+          provider,
+          payload.prompt,
+          payload,
+          events(),
+          { ...local, parsed: parsePromptLocal(payload.prompt), _context_events: events() },
+        );
+        validateExternalPlan(llmPlan, local);
+        return llmPlan;
+      } catch (err) {
+        local.warning = `自定义 AI 调用失败（${String(err.message).slice(0, 120)}），已回退到本地排程引擎`;
+        return local;
+      }
+    }
+    local.warning = provider ? "未填写 API Key，使用本地排程引擎" : "";
+    return local;
+  } finally {
+    state.planLoading = false;
+    emit("plan");
+  }
+}
+
+export async function applyPlan(planId, blocks) {
+  let created = 0;
+  for (const b of blocks) {
+    try {
+      createEvent({
+        title: b.title,
+        start_at: b.start_at,
+        end_at: b.end_at,
+        workspace_id: b.workspace_id || "ws_personal",
+        calendar_id: b.calendar_id || "cal_personal",
+        priority: b.priority || "normal",
+        reason: b.reason,
+      });
+      created += 1;
+    } catch {
+      /* skip failed blocks */
+    }
+  }
+  return { created_count: created, failed_count: blocks.length - created };
+}
+
+/* ------------------------------ AI provider ops ------------------------------ */
+
+export async function testProviderConfig(provider) {
+  const result = await testProvider(provider);
+  state.data.providers = state.data.providers.map((p) =>
+    p.id === provider.id ? { ...p, last_test_at: ymdhm(new Date()), last_test_ok: result.ok } : p,
+  );
+  saveLocal();
+  emit("providers");
+  return result;
+}
+
+/* ------------------------------ device calendar ------------------------------ */
 
 export function nativeAvailable() {
   return isNative();
@@ -76,10 +523,6 @@ export function deviceCalendars() {
   }
 }
 
-/**
- * Pull the phone's own calendar into `state.deviceEvents`. Only meaningful
- * inside the packaged app; in a browser it is a no-op.
- */
 export function refreshDeviceCalendar({ silent = true } = {}) {
   if (!deviceCalendarReady()) {
     state.deviceEvents = [];
@@ -102,11 +545,6 @@ export function refreshDeviceCalendar({ silent = true } = {}) {
   }
 }
 
-export function isDeviceEvent(ev) {
-  return ev && ev.source === "device";
-}
-
-/** Write an event into the phone calendar and mirror it into app state. */
 export function saveToDeviceCalendar(payload) {
   const start = parseDate(payload.start_at);
   const end = parseDate(payload.end_at);
@@ -135,7 +573,6 @@ export function saveToDeviceCalendar(payload) {
   return local;
 }
 
-/** Native exact-alarm reminder so it fires with the app closed. */
 export function scheduleReminder(ev) {
   if (!isNative()) return false;
   const start = parseDate(ev.start_at);
@@ -156,6 +593,22 @@ export function cancelReminder(ev) {
   cancelNativeReminder(hashId(ev.id));
 }
 
+/* ------------------------------ helpers ------------------------------ */
+
+function parsePromptLocal(prompt) {
+  return { parsed: { tasks: [] } };
+}
+
+function validateExternalPlan(llmPlan, localPlan) {
+  if (!llmPlan || !Array.isArray(llmPlan.blocks)) {
+    llmPlan.blocks = localPlan.blocks;
+    llmPlan.summary = localPlan.summary;
+  }
+  llmPlan.range_start = localPlan.range_start;
+  llmPlan.range_end = localPlan.range_end;
+  return llmPlan;
+}
+
 function hashId(value) {
   let h = 0;
   const text = String(value || "");
@@ -165,289 +618,33 @@ function hashId(value) {
   return h;
 }
 
-export function settings() {
-  return state.data?.settings || {};
+function shiftDay(value, days) {
+  const d = parseDate(value);
+  if (!d) return value;
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-export function workspaces() {
-  return state.data?.workspaces || [];
+/* ------------------------------ listeners ------------------------------ */
+
+const listeners = new Set();
+
+export function subscribe(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
 }
 
-export function workspace(id) {
-  return workspaces().find((w) => w.id === id) || workspaces()[0] || { id: "ws_personal", name: "个人", type: "personal", color: "#3B6FF5" };
+export function emit(reason = "") {
+  for (const fn of listeners) fn(reason);
 }
 
-export function workspaceType(id) {
-  return workspace(id).type;
-}
+/* ------------------------------ reset ------------------------------ */
 
-export function workspaceColor(id) {
-  return workspace(id).color;
-}
-
-export function calendars() {
-  return state.data?.calendars || [];
-}
-
-export function calendar(id) {
-  return calendars().find((c) => c.id === id);
-}
-
-export function events() {
-  const base = state.data?.events || [];
-  const device = state.deviceEvents || [];
-  return device.length ? [...base, ...device] : base;
-}
-
-export function tasks() {
-  return state.data?.tasks || [];
-}
-
-export function providers() {
-  return state.data?.providers || [];
-}
-
-export function connections() {
-  return state.data?.connections || [];
-}
-
-export function notifications() {
-  return state.data?.notifications || [];
-}
-
-export function activeWorkspaces() {
-  const set = state.filters.workspaces;
-  if (!set || set.size === 0) return workspaces().map((w) => w.id);
-  return [...set];
-}
-
-export function activeCalendars() {
-  const set = state.filters.calendars;
-  const all = calendars().filter((c) => c.visible);
-  const base = set && set.size ? all.filter((c) => set.has(c.id)) : all;
-  return base.map((c) => c.id);
-}
-
-export function isVisibleEvent(ev) {
-  if (isDeviceEvent(ev)) return true;
-  const wss = activeWorkspaces();
-  const cals = activeCalendars();
-  if (wss.length && !wss.includes(ev.workspace_id)) return false;
-  if (cals.length && !cals.includes(ev.calendar_id)) return false;
-  return true;
-}
-
-export function toggleFilter(kind, id) {
-  const set = state.filters[kind];
-  if (!set) return;
-  if (set.has(id)) set.delete(id);
-  else set.add(id);
-  emit("filters");
-}
-
-export function clearFilters() {
-  state.filters.workspaces.clear();
-  state.filters.calendars.clear();
-  emit("filters");
-}
-
-/* ------------------------------ mutations ------------------------------ */
-
-export async function createEvent(payload) {
-  const res = await api("/api/events", { method: "POST", body: payload });
-  state.data.events.push(res.event);
-  state.data.events.sort((a, b) => a.start_at.localeCompare(b.start_at));
-  await refreshStats();
-  emit("events");
-  return res.event;
-}
-
-export async function updateEvent(id, payload) {
-  const res = await api(`/api/events/${id}`, { method: "PATCH", body: payload });
-  const idx = state.data.events.findIndex((e) => e.id === id);
-  if (idx >= 0) state.data.events[idx] = res.event;
-  state.data.events.sort((a, b) => a.start_at.localeCompare(b.start_at));
-  await refreshStats();
-  emit("events");
-  return res.event;
-}
-
-export async function deleteEvent(id, scope = "all", occurrence = null) {
-  const qs = new URLSearchParams({ scope });
-  if (occurrence) qs.set("occurrence", occurrence);
-  await api(`/api/events/${id}?${qs.toString()}`, { method: "DELETE" });
-  if (scope === "single" && occurrence) {
-    const ev = state.data.events.find((e) => e.id === id);
-    if (ev) {
-      ev.exdates = [...(ev.exdates || []), occurrence.slice(0, 10)];
-    }
-  } else {
-    state.data.events = state.data.events.filter((e) => e.id !== id);
-  }
-  await refreshStats();
-  emit("events");
-}
-
-export async function duplicateEvent(id) {
-  const res = await api(`/api/events/${id}/duplicate`, { method: "POST" });
-  state.data.events.push(res.event);
-  emit("events");
-  return res.event;
-}
-
-export async function createTask(payload) {
-  const res = await api("/api/tasks", { method: "POST", body: payload });
-  state.data.tasks.unshift(res.task);
-  await refreshStats();
-  emit("tasks");
-  return res.task;
-}
-
-export async function updateTask(id, payload) {
-  const res = await api(`/api/tasks/${id}`, { method: "PATCH", body: payload });
-  const idx = state.data.tasks.findIndex((t) => t.id === id);
-  if (idx >= 0) state.data.tasks[idx] = res.task;
-  await refreshStats();
-  emit("tasks");
-  return res.task;
-}
-
-export async function deleteTask(id) {
-  await api(`/api/tasks/${id}`, { method: "DELETE" });
-  state.data.tasks = state.data.tasks.filter((t) => t.id !== id);
-  await refreshStats();
-  emit("tasks");
-}
-
-export async function completeTask(id, done = true) {
-  const res = await api(`/api/tasks/${id}/complete`, { method: "POST", body: { done } });
-  const idx = state.data.tasks.findIndex((t) => t.id === id);
-  if (idx >= 0) state.data.tasks[idx] = res.task;
-  await refreshStats();
-  emit("tasks");
-  return res.task;
-}
-
-export async function saveSettings(patch) {
-  const res = await api("/api/settings", { method: "PATCH", body: patch });
-  state.data.settings = res.settings;
-  emit("settings");
-  return res.settings;
-}
-
-export async function refreshStats() {
-  try {
-    const data = await api("/api/state");
-    state.data.stats = data.stats;
-    state.data.notifications = data.notifications;
-  } catch {
-    /* keep the previous stats on transient errors */
-  }
-}
-
-export async function requestPlan(payload) {
-  state.planLoading = true;
-  emit("plan");
-  try {
-    const res = await api("/api/ai/plan", { method: "POST", body: payload });
-    state.plan = res.plan;
-    return res.plan;
-  } finally {
-    state.planLoading = false;
-    emit("plan");
-  }
-}
-
-export async function applyPlan(planId, blocks) {
-  const res = await api("/api/ai/apply", { method: "POST", body: { plan_id: planId, blocks } });
-  await loadState({ silent: true });
-  emit("events");
-  return res;
-}
-
-/* ------------------------------ selectors ------------------------------ */
-
-export function eventsForDay(dayKey) {
-  const out = [];
-  for (const ev of events()) {
-    if (!isVisibleEvent(ev)) continue;
-    for (const inst of expand(ev, dayKey)) out.push(inst);
-  }
-  return out.sort((a, b) => a.start_at.localeCompare(b.start_at));
-}
-
-const WEEKDAY_CODES = [0, 1, 2, 3, 4, 5, 6];
-
-function occursOn(ev, dayKey) {
-  const rec = ev.recurrence;
-  const base = parseDate(ev.start_at);
-  const day = parseDate(dayKey);
-  if (!base || !day) return false;
-  const bd = new Date(base.getFullYear(), base.getMonth(), base.getDate());
-  if (!rec) return bd.getTime() === day.getTime();
-  if ((ev.exdates || []).includes(dayKey)) return false;
-  if (day < bd) return false;
-  if (rec.until && dayKey > rec.until) return false;
-  const interval = Math.max(1, rec.interval || 1);
-  const dayDiff = Math.round((day - bd) / 86400000);
-  if (rec.freq === "daily") return dayDiff % interval === 0;
-  if (rec.freq === "weekly") {
-    if (rec.byWeekday && rec.byWeekday.length) {
-      if (!rec.byWeekday.includes(day.getDay() === 0 ? 6 : day.getDay() - 1)) return false;
-      const monday = new Date(day);
-      monday.setDate(day.getDate() - ((day.getDay() + 6) % 7));
-      const baseMonday = new Date(bd);
-      baseMonday.setDate(bd.getDate() - ((bd.getDay() + 6) % 7));
-      return Math.round((monday - baseMonday) / (86400000 * 7)) % interval === 0;
-    }
-    return dayDiff % (7 * interval) === 0;
-  }
-  if (rec.freq === "monthly") {
-    if (day.getDate() !== bd.getDate()) return false;
-    const months = (day.getFullYear() - bd.getFullYear()) * 12 + day.getMonth() - bd.getMonth();
-    return months % interval === 0;
-  }
-  if (rec.freq === "yearly") {
-    return day.getMonth() === bd.getMonth() && day.getDate() === bd.getDate();
-  }
-  return false;
-}
-
-export function expand(ev, dayKey) {
-  const base = parseDate(ev.start_at);
-  const end = parseDate(ev.end_at);
-  if (!base || !end) return [];
-  if (!ev.recurrence) {
-    const dayStart = parseDate(dayKey);
-    const dayEnd = new Date(dayStart.getTime() + 86400000);
-    if (end > dayStart && base < dayEnd) {
-      return [{ ...ev, instance_id: ev.id, occurrence_start: ev.start_at, start_at: ev.start_at, end_at: ev.end_at, is_recurring: false }];
-    }
-    return [];
-  }
-  if (!occursOn(ev, dayKey)) return [];
-  const target = parseDate(dayKey);
-  const shift = target - new Date(base.getFullYear(), base.getMonth(), base.getDate());
-  const s = new Date(base.getTime() + shift);
-  const e = new Date(end.getTime() + shift);
-  return [{
-    ...ev,
-    instance_id: `${ev.id}@${dayKey}`,
-    occurrence_start: ymdhm(s),
-    start_at: ymdhm(s),
-    end_at: ymdhm(e),
-    is_recurring: true,
-  }];
-}
-
-export function tasksDueOn(dayKey) {
-  return tasks().filter((t) => t.due_at && t.due_at.slice(0, 10) === dayKey);
-}
-
-export function openTasks() {
-  return tasks().filter((t) => t.status !== "done");
-}
-
-export function unreadCount() {
-  return notifications().filter((n) => !n.read_at).length;
+export function resetAll() {
+  localStorage.removeItem(KEY);
+  state.data = defaultState();
+  state.plan = null;
+  state.ready = true;
+  saveLocal();
+  emit("state");
 }
