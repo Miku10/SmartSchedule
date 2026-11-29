@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">智能日程助手</string>
+    <string name="server_settings">服务器设置</string>
+</resources>

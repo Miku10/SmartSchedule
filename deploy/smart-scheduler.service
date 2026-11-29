@@ -1,0 +1,28 @@
+[Unit]
+Description=Smart Schedule Assistant (智能日程助手)
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=miku
+Group=miku
+WorkingDirectory=/opt/smart-scheduler/server
+Environment=PYTHONUNBUFFERED=1
+Environment=APP_DATA_DIR=/opt/smart-scheduler/data
+Environment=APP_DB=/opt/smart-scheduler/data/app.db
+Environment=APP_SECRET_FILE=/opt/smart-scheduler/data/secret.key
+Environment=XDG_RUNTIME_DIR=/run/user/__APP_UID__
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/__APP_UID__/bus
+ExecStart=/opt/smart-scheduler/venv/bin/waitress-serve --host=0.0.0.0 --port=80 --threads=8 app:app
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+UMask=0077
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

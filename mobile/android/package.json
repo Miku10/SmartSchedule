@@ -1,0 +1,6 @@
+{
+  "name": "smart-scheduler-android",
+  "version": "1.0.0",
+  "private": true,
+  "description": "智能日程助手 Android 壳工程（WebView + 原生通知/分享）"
+}
