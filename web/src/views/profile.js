@@ -20,7 +20,6 @@ import {
   loadState,
   nativeAvailable,
   notifications,
-  official,
   providers,
   refreshDeviceCalendar,
   saveSettings,
@@ -34,24 +33,31 @@ import { busyButton, confirmDialog, field, openSheet, readForm, switchRow } from
 import { appVersion, checkAppVersion, requestNativeUpdate, versionCodeOf } from "../native.js";
 import {
   openAccountSheet,
-  openLoginForm,
-  openOfficialGate,
   openLocalProfile,
   signedIn,
 } from "./account.js";
 
 const PROVIDER_PRESETS = [
-  { name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-  { name: "DeepSeek", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
-  { name: "通义千问", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
-  { name: "自定义", base_url: "", model: "" },
+  { name: "OpenAI", fmt: "openai", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { name: "DeepSeek", fmt: "openai", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { name: "通义千问", fmt: "openai", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+  { name: "Claude (Anthropic)", fmt: "anthropic", base_url: "https://api.anthropic.com", model: "claude-sonnet-4-5" },
+  { name: "Google Gemini", fmt: "gemini", base_url: "https://generativelanguage.googleapis.com", model: "gemini-2.0-flash" },
+  { name: "Ollama 本地", fmt: "ollama", base_url: "http://127.0.0.1:11434", model: "qwen2.5:7b" },
+  { name: "自定义", fmt: "openai", base_url: "", model: "" },
+];
+
+const API_FORMATS = [
+  { value: "openai", label: "OpenAI 兼容" },
+  { value: "anthropic", label: "Anthropic" },
+  { value: "gemini", label: "Google Gemini" },
+  { value: "ollama", label: "Ollama（本地）" },
 ];
 
 export function renderProfile() {
   const s = settings();
   const user = state.data?.user || {};
   const stats = state.data?.stats || {};
-  const officialInfo = official();
   const conns = connections();
   const provs = providers();
   const unread = unreadCount();
@@ -90,7 +96,7 @@ export function renderProfile() {
           <span class="avatar" style="background:${state.data?.signed_in ? "#0f766e" : "#94a3b8"};width:30px;height:30px;font-size:12px">${icon("user", 15)}</span>
           <div class="grow">
             <div class="title">${state.data?.signed_in ? "账号与登录" : "登录 / 注册"}</div>
-            <div class="meta">${state.data?.signed_in ? "已登录 · 官方 AI 仍需服务端授权" : "免登录使用；官方 AI 能力需要登录"}</div>
+            <div class="meta">${state.data?.signed_in ? "已登录" : "免登录使用；登录后可同步资料"}</div>
           </div>
           ${icon("chevron", 16, "chev")}
         </div>
@@ -126,32 +132,42 @@ export function renderProfile() {
           </div>
           ${icon("chevron", 16, "chev")}
         </div>
-        <div class="row tap" data-act="official">
-          <span class="avatar" style="background:#cbd5e1;width:30px;height:30px;font-size:12px">${icon("cloud", 15)}</span>
-          <div class="grow">
-            <div class="title">官方 AI 服务</div>
-            <div class="meta">${state.data?.signed_in ? "已登录 · 官方未授权" : "需要登录后才能使用"}</div>
-          </div>
-          <span class="pill">${state.data?.signed_in ? "未授权" : "需登录"}</span>
-        </div>
       </div>
     </div>
 
     <div class="section">
-      <div class="section-head"><h2>空间与成员</h2></div>
-      <div class="card" style="padding:6px 14px">
+      <div class="section-head"><h2>空间与成员</h2>${signedIn() ? `<button class="more" data-act="ws-create">${icon("plus", 13)} 新建</button>` : ""}</div>
+      ${
+        signedIn()
+          ? `<div class="card" style="padding:6px 14px">
         ${workspaces()
           .map(
             (w) => `<div class="row tap" data-ws-info="${w.id}">
               <span style="width:10px;height:10px;border-radius:3px;background:${w.color}"></span>
-              <div class="grow"><div class="title">${escapeHtml(w.name)}空间</div>
-                <div class="meta">${w.type === "personal" ? "仅自己可见" : `${w.members?.length || 0} 位成员 · ${roleLabel(w.members?.[0]?.role)}`}</div>
+              <div class="grow"><div class="title">${escapeHtml(w.name)}${w.type !== "personal" ? ` <span class="pill">${w.type === "family" ? "家庭" : "工作"}</span>` : ""}</div>
+                <div class="meta">${w.type === "personal" ? "仅自己可见 · 日程只保存在本机" : `${w.members?.length || 0} 位成员${w.is_owner ? " · 我是创建者" : ""}`}</div>
               </div>
               <div class="avatar-stack">${(w.members || []).slice(0, 3).map((m) => `<span class="avatar" style="background:${darken(m.color, 0.3)}">${escapeHtml(m.initial)}</span>`).join("")}</div>
             </div>`,
           )
           .join("")}
-      </div>
+        <div class="row tap" data-act="ws-join">
+          <span class="avatar" style="background:#475569;width:30px;height:30px;font-size:12px">${icon("plus", 15)}</span>
+          <div class="grow"><div class="title">输入家庭码加入</div><div class="meta">家人把 6 位家庭码发给你即可加入</div></div>
+          ${icon("chevron", 16, "chev")}
+        </div>
+      </div>`
+          : `<div class="card" style="padding:6px 14px">
+        <div class="row tap" data-act="workspaces-login">
+          <span class="avatar" style="background:#94a3b8;width:30px;height:30px;font-size:12px">${icon("lock", 15)}</span>
+          <div class="grow">
+            <div class="title">家庭 / 工作空间需登录后使用</div>
+            <div class="meta">登录后可创建空间、用家庭码邀请成员</div>
+          </div>
+          <span class="pill">需登录</span>
+        </div>
+      </div>`
+      }
     </div>
 
     <div class="section">
@@ -201,7 +217,7 @@ export function renderProfile() {
     <div class="section">
       <div class="card" style="background:var(--surface-2);box-shadow:none">
         <div class="hstack"><span style="color:var(--muted)">${icon("shield", 16)}</span>
-          <span class="tiny muted" style="line-height:1.6">API Key 使用 Fernet 加密保存在服务端，不会明文写入日志或返回给页面。官方 AI 在未获得服务端授权前始终保持关闭。</span>
+          <span class="tiny muted" style="line-height:1.6">API Key 使用 Fernet 加密保存在服务端，不会明文写入日志或返回给页面。个人日程数据只保存在本机，不会上传服务端。</span>
         </div>
       </div>
       <div class="card" style="padding:6px 14px;margin-top:12px">
@@ -249,9 +265,11 @@ export function bindProfile(root) {
   root.querySelector('[data-act="connections"]')?.addEventListener("click", openConnections);
   root.querySelectorAll("[data-conn]").forEach((el) => el.addEventListener("click", () => openConnectionDetail(el.dataset.conn)));
   root.querySelectorAll('[data-act="ai-settings"]').forEach((el) => el.addEventListener("click", openAISettings));
-  root.querySelector('[data-act="official"]')?.addEventListener("click", openOfficialGate);
   root.querySelectorAll('[data-act="profile"]').forEach((el) => el.addEventListener("click", () => (signedIn() ? openAccountSheet() : openLocalProfile())));
   root.querySelector('[data-act="account"]')?.addEventListener("click", openAccountSheet);
+  root.querySelector('[data-act="workspaces-login"]')?.addEventListener("click", openAccountSheet);
+  root.querySelector('[data-act="ws-create"]')?.addEventListener("click", openWorkspaceCreate);
+  root.querySelector('[data-act="ws-join"]')?.addEventListener("click", openWorkspaceJoin);
   root.querySelector('[data-act="check-update"]')?.addEventListener("click", openUpdateSheet);
   root.querySelectorAll("[data-ws-info]").forEach((el) => el.addEventListener("click", () => openWorkspaceInfo(el.dataset.wsInfo)));
   root.querySelector('[data-act="region"]')?.addEventListener("click", openRegion);
@@ -658,7 +676,6 @@ function openICSImport() {
 
 function openAISettings() {
   const provs = providers();
-  const officialInfo = official();
   openSheet({
     title: "AI 服务设置",
     body: `
@@ -671,7 +688,7 @@ function openAISettings() {
                 (p) => `<div class="row tap" data-prov="${p.id}">
                   <div class="grow"><div class="title">${escapeHtml(p.name)}${p.is_default ? ` <span class="pill info">默认</span>` : ""}</div>
                     <div class="meta">${escapeHtml(p.model)} · ${escapeHtml(p.base_url)}</div>
-                    <div class="tiny muted" style="margin-top:2px">密钥 ${p.has_key ? escapeHtml(p.key_hint) : "未填写"}${p.last_test_at ? ` · 最近测试 ${p.last_test_ok ? "成功" : "失败"}` : ""}</div>
+                    <div class="tiny muted" style="margin-top:2px">${API_FORMATS.find((f) => f.value === p.provider_type)?.label || "OpenAI 兼容"} · 密钥 ${p.has_key ? escapeHtml(p.key_hint) : "未填写"}${p.last_test_at ? ` · 最近测试 ${p.last_test_ok ? "成功" : "失败"}` : ""}</div>
                   </div>
                   ${icon("chevron", 16, "chev")}
                 </div>`,
@@ -679,17 +696,7 @@ function openAISettings() {
               .join("")}</div>`
           : `<div class="card"><div class="empty" style="padding:18px"><p><strong style="display:block;color:var(--ink-2);margin-bottom:4px">还没有配置自定义 AI</strong>未配置时使用内置本地排程引擎，基础日程与提醒不受影响。</p></div></div>`
       }
-      <div class="section"><div class="section-head"><h2>官方 AI 服务</h2></div>
-        <div class="card">
-          <div class="hstack"><span style="width:34px;height:34px;border-radius:10px;background:#eef2f7;display:grid;place-items:center;color:#94a3b8">${icon("cloud", 18)}</span>
-            <div class="grow"><div style="font-size:14px;font-weight:600">官方未提供该功能</div>
-              <div class="tiny muted">未获得服务端授权（${escapeHtml(officialInfo.reason || "")}）</div></div>
-          </div>
-          <div class="hr"></div>
-          ${officialInfo.features.map((f) => `<div class="row" style="padding:8px 0"><div class="grow"><div class="title" style="font-size:13.5px">${escapeHtml(f.name)}</div><div class="meta">${escapeHtml(f.message)}</div></div><span class="pill">未授权</span></div>`).join("")}
-          <p class="tiny muted" style="margin-top:8px;line-height:1.6">官方能力按功能粒度授权，客户端无法通过本地缓存或修改配置启用。自定义 AI 服务商不受此开关影响。</p>
-        </div>
-      </div>
+      <p class="tiny muted" style="margin:10px 4px 0;line-height:1.6">所有 AI 能力均为你自带的配置（BYOK），支持 OpenAI 兼容、Anthropic、Gemini 与本地 Ollama。未配置服务商时，排程由内置本地引擎完成，不联网。</p>
     `,
     onMount(apiSheet) {
       apiSheet.el.querySelector("[data-add]").addEventListener("click", () => {
@@ -710,17 +717,24 @@ function openAISettings() {
 function openProviderEditor(provider) {
   const isEdit = !!provider;
   const preset = PROVIDER_PRESETS[0];
+  const fmt = provider?.provider_type || "openai";
   openSheet({
     title: isEdit ? "编辑 AI 服务商" : "添加 AI 服务商",
     body: `
-      ${!isEdit ? `<div class="field"><label>快速选择</label><div class="chips">${PROVIDER_PRESETS.map((p, i) => `<button class="chip ${i === 0 ? "active" : ""}" data-preset="${i}">${p.name}</button>`).join("")}</div></div>` : ""}
+      ${!isEdit ? `<div class="field"><label>快速选择</label><div class="chips" style="flex-wrap:wrap">${PROVIDER_PRESETS.map((p, i) => `<button class="chip ${i === 0 ? "active" : ""}" data-preset="${i}">${p.name}</button>`).join("")}</div></div>` : ""}
+      <div class="field"><label>API 格式</label>
+        <select class="select" name="provider_type">${API_FORMATS.map((f) => `<option value="${f.value}" ${f.value === fmt ? "selected" : ""}>${f.label}</option>`).join("")}</select>
+        <p class="tiny muted" style="margin-top:6px" data-fmt-hint></p>
+      </div>
       ${field({ label: "名称", name: "name", value: provider?.name || preset.name, placeholder: "例如：我的 OpenAI" })}
       ${field({ label: "接口地址（Base URL）", name: "base_url", value: provider?.base_url || preset.base_url, placeholder: "https://api.openai.com/v1" })}
       ${field({ label: "模型名称", name: "model", value: provider?.model || preset.model, placeholder: "gpt-4o-mini" })}
-      <div class="field"><label>API Key</label>
+      ${fmt === "ollama"
+        ? `<div class="notice info">${icon("info", 15)}<span>Ollama 本地运行，无需 API Key。</span></div>`
+        : `<div class="field"><label>API Key</label>
         <input class="input" type="password" name="api_key" placeholder="${isEdit && provider.has_key ? `已保存 ${escapeHtml(provider.key_hint)}，留空则不修改` : "sk-..."}" autocomplete="off" />
         <p class="tiny muted" style="margin-top:6px">密钥使用 Fernet 加密保存，界面仅显示掩码，日志不记录密钥。</p>
-      </div>
+      </div>`}
       <div class="field-row">
         <div class="field"><label>Temperature</label><input class="input" type="number" step="0.1" min="0" max="2" name="temperature" value="${provider?.temperature ?? 0.3}" /></div>
         <div class="field"><label>最大 Token</label><input class="input" type="number" min="100" max="32000" name="max_tokens" value="${provider?.max_tokens ?? 1200}" /></div>
@@ -741,6 +755,21 @@ function openProviderEditor(provider) {
         defaultOn = !defaultOn;
         sw.classList.toggle("on", defaultOn);
       });
+
+      const fmtHint = {
+        openai: "适用于 OpenAI、DeepSeek、通义、Moonshot、GLM 及任何 OpenAI 兼容中转站。",
+        anthropic: "Claude 系列。接口地址填 https://api.anthropic.com，模型如 claude-sonnet-4-5。",
+        gemini: "Google 官方接口。接口地址填 https://generativelanguage.googleapis.com，无需加 /v1beta。",
+        ollama: "本地 Ollama 默认 http://127.0.0.1:11434，先运行 ollama pull 拉取模型。",
+      };
+      const fmtSelect = root.querySelector('[name="provider_type"]');
+      const setHint = (value) => {
+        const el = root.querySelector("[data-fmt-hint]");
+        if (el) el.textContent = fmtHint[value] || "";
+      };
+      setHint(fmt);
+      fmtSelect?.addEventListener("change", () => setHint(fmtSelect.value));
+
       root.querySelectorAll("[data-preset]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const p = PROVIDER_PRESETS[Number(btn.dataset.preset)];
@@ -748,6 +777,10 @@ function openProviderEditor(provider) {
           root.querySelector('[name="name"]').value = p.name;
           root.querySelector('[name="base_url"]').value = p.base_url;
           root.querySelector('[name="model"]').value = p.model;
+          if (p.fmt && fmtSelect) {
+            fmtSelect.value = p.fmt;
+            setHint(p.fmt);
+          }
         });
       });
       root.querySelector('[data-act="save"]')?.addEventListener("click", async (e) => {
@@ -756,13 +789,20 @@ function openProviderEditor(provider) {
           toast("请填写接口地址与模型名称", { type: "err" });
           return;
         }
+        const chosenFmt = fmtSelect ? fmtSelect.value : "openai";
+        const needsKey = chosenFmt !== "ollama";
+        if (needsKey && !form.api_key && !isEdit) {
+          toast("请填写 API Key（Ollama 本地模式无需 Key）", { type: "err" });
+          return;
+        }
         const restore = busyButton(e.currentTarget, "保存中");
         try {
-          const payload = { ...form, is_default: defaultOn };
+          const payload = { ...form, provider_type: chosenFmt, is_default: defaultOn };
           if (isEdit) {
             if (!payload.api_key) delete payload.api_key;
             await api(`/api/providers/${provider.id}`, { method: "PATCH", body: payload });
           } else {
+            if (chosenFmt === "ollama") delete payload.api_key;
             await api("/api/providers", { method: "POST", body: payload });
           }
           await loadState();
@@ -856,35 +896,189 @@ function openUpdateSheet() {
 
 function openWorkspaceInfo(id) {
   const ws = workspace(id);
+  const isOwner = !!ws.is_owner;
+  const code = ws.invite_code;
   openSheet({
-    title: `${ws.name}空间`,
+    title: `${ws.name}`,
     body: `
       <div class="card">
         <div class="hstack"><span class="avatar" style="background:${darken(ws.color, 0.3)}">${escapeHtml(ws.name.slice(0, 1))}</span>
-          <div class="grow"><div class="title">${escapeHtml(ws.name)}空间</div>
-            <div class="meta">${ws.type === "personal" ? "单用户 · 默认私有" : `${ws.members?.length || 0} 位成员`}</div></div>
-          <span class="pill">${ws.type === "personal" ? "私有" : ws.type === "family" ? "家庭共享" : "团队协作"}</span>
+          <div class="grow"><div class="title">${escapeHtml(ws.name)}</div>
+            <div class="meta">${ws.type === "personal" ? "个人空间 · 日程只保存在本机" : `${ws.members?.length || 0} 位成员`}</div></div>
+          <span class="pill">${ws.type === "personal" ? "私有" : ws.type === "family" ? "家庭共享" : "工作共享"}</span>
         </div>
       </div>
-      <div class="section"><div class="section-head"><h2>成员与角色</h2></div>
+      ${
+        ws.type !== "personal" && isOwner && code
+          ? `<div class="card">
+        <div class="tiny muted" style="margin-bottom:8px">家庭码 · 把它发给家人，输入即可加入本空间</div>
+        <div class="hstack" style="gap:10px">
+          <div style="font-size:30px;font-weight:800;letter-spacing:.35em;color:var(--brand)">${escapeHtml(code)}</div>
+          <button class="btn ghost" data-copy-code style="margin-left:auto">复制</button>
+          <button class="btn ghost" data-rotate-code>重置</button>
+        </div>
+      </div>`
+          : ws.type !== "personal" && !isOwner
+            ? `<div class="card"><div class="tiny" style="line-height:1.7;color:var(--ink-2)">由空间创建者管理家庭码；如需邀请他人，请联系创建者。</div></div>`
+            : ""
+      }
+      <div class="section"><div class="section-head"><h2>成员</h2></div>
         <div class="card" style="padding:6px 14px">
           ${(ws.members || [])
             .map(
               (m) => `<div class="row"><span class="avatar" style="background:${darken(m.color, 0.3)};width:30px;height:30px;font-size:12px">${escapeHtml(m.initial)}</span>
-                <div class="grow"><div class="title" style="font-size:14px">${escapeHtml(m.name)}</div><div class="meta">${roleLabel(m.role)}</div></div>
-                ${m.role === "owner" ? `<span class="pill">所有者</span>` : ""}</div>`,
+                <div class="grow"><div class="title" style="font-size:14px">${escapeHtml(m.name)}${m.account_id === state.data?.account?.id ? "（我）" : ""}</div><div class="meta">${roleLabel(m.role)}</div></div>
+                ${m.role === "owner" ? `<span class="pill info">创建者</span>` : isOwner && m.role !== "owner" ? `<button class="btn ghost" data-remove-member="${m.id}" style="color:#b42318;padding:4px 10px">移除</button>` : ""}</div>`,
             )
             .join("")}
         </div>
       </div>
-      <div class="section"><div class="section-head"><h2>权限说明</h2></div>
-        <div class="card"><div class="tiny" style="line-height:1.75;color:var(--ink-2)">
-          ${ws.type === "personal" ? "个人空间默认只有本人可见、可编辑。其他空间的成员无法查看这里的任何事件。" : ""}
-          ${ws.type === "family" ? "家庭空间支持管理员、编辑者、查看者三种角色。事件可单独设为私密，默认不向其他成员公开个人日历。" : ""}
-          ${ws.type === "work" ? "工作空间支持所有者、管理员、成员、只读角色。会议忙闲可用于冲突检查，但不会向成员泄露私人事件标题。" : ""}
-        </div></div>
-      </div>
+      ${ws.type !== "personal" ? `<div class="card"><div class="tiny" style="line-height:1.75;color:var(--ink-2)">加入空间后，成员之间可以看到彼此在该空间日历中的日程；个人空间（我的日历）的日程不会共享。</div></div>` : ""}
+      ${!isOwner && ws.type !== "personal" ? `<button class="btn danger block" style="margin-top:14px" data-leave-ws>退出该空间</button>` : ""}
+      ${isOwner && ws.type !== "personal" ? `<button class="btn danger block" style="margin-top:14px" data-delete-ws>删除空间</button>` : ""}
     `,
+    onMount(apiSheet) {
+      apiSheet.el.querySelector("[data-copy-code]")?.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(code);
+          toast("家庭码已复制", { type: "ok" });
+        } catch {
+          toast(`家庭码：${code}`, { duration: 6000 });
+        }
+      });
+      apiSheet.el.querySelector("[data-rotate-code]")?.addEventListener("click", async (e) => {
+        const ok = await confirmDialog({
+          title: "重置家庭码",
+          message: "旧的家庭码会立即失效，已加入的成员不受影响。确定重置？",
+          okText: "重置",
+        });
+        if (!ok) return;
+        try {
+          const res = await api(`/api/workspaces/${ws.id}/invite`, { method: "POST" });
+          await loadState({ silent: true });
+          apiSheet.close();
+          openWorkspaceInfo(ws.id);
+          toast(`新家庭码：${res.invite_code}`, { duration: 6000 });
+        } catch (err) {
+          toast(err.message, { type: "err" });
+        }
+      });
+      apiSheet.el.querySelectorAll("[data-remove-member]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          const ok = await confirmDialog({ title: "移除成员", message: "该成员将不再看到本空间的共享日程。", okText: "移除", danger: true });
+          if (!ok) return;
+          try {
+            await api(`/api/workspaces/${ws.id}/members/${btn.dataset.removeMember}`, { method: "DELETE" });
+            await loadState({ silent: true });
+            apiSheet.close();
+            openWorkspaceInfo(ws.id);
+            toast("已移除");
+          } catch (err) {
+            toast(err.message, { type: "err" });
+          }
+        }),
+      );
+      apiSheet.el.querySelector("[data-leave-ws]")?.addEventListener("click", async () => {
+        const ok = await confirmDialog({ title: "退出空间", message: "退出后将看不到该空间的共享日程。", okText: "退出", danger: true });
+        if (!ok) return;
+        try {
+          await api(`/api/workspaces/${ws.id}/leave`, { method: "POST" });
+          await loadState({ silent: true });
+          apiSheet.close();
+          window.__rerender();
+          toast("已退出空间");
+        } catch (err) {
+          toast(err.message, { type: "err" });
+        }
+      });
+      apiSheet.el.querySelector("[data-delete-ws]")?.addEventListener("click", async () => {
+        const ok = await confirmDialog({ title: "删除空间", message: "空间、成员关系与其共享日历将被删除。此操作不可撤销。", okText: "删除", danger: true });
+        if (!ok) return;
+        try {
+          await api(`/api/workspaces/${ws.id}`, { method: "DELETE" });
+          await loadState({ silent: true });
+          apiSheet.close();
+          window.__rerender();
+          toast("空间已删除");
+        } catch (err) {
+          toast(err.message, { type: "err" });
+        }
+      });
+    },
+  });
+}
+
+function openWorkspaceCreate() {
+  openSheet({
+    title: "新建空间",
+    body: `
+      ${field({ label: "空间名称", name: "name", placeholder: "例如：我们的家" })}
+      <div class="field"><label>类型</label>
+        <select class="select" name="type">
+          <option value="family">家庭 — 与家人共享日程</option>
+          <option value="work">工作 — 与同事协作</option>
+        </select>
+      </div>
+      <div class="notice info" style="margin-top:10px">${icon("info", 15)}<span>创建后自动生成 6 位家庭码；把这个码发给家人，对方登录后输入即可加入。</span></div>
+    `,
+    foot: `<button class="btn ghost" data-cancel>取消</button><button class="btn primary" data-save>创建</button>`,
+    onMount(apiSheet) {
+      apiSheet.el.querySelector("[data-cancel]").addEventListener("click", () => apiSheet.close());
+      apiSheet.el.querySelector("[data-save]").addEventListener("click", async (e) => {
+        const form = readForm(apiSheet.el);
+        if (!form.name?.trim()) {
+          toast("请填写空间名称", { type: "err" });
+          return;
+        }
+        const restore = busyButton(e.currentTarget, "创建中");
+        try {
+          const res = await api("/api/workspaces", { method: "POST", body: form });
+          await loadState({ silent: true });
+          apiSheet.close();
+          window.__rerender();
+          toast(`已创建，家庭码 ${res.workspace.invite_code}`, { duration: 8000 });
+        } catch (err) {
+          restore();
+          toast(err.message, { type: "err" });
+        }
+      });
+    },
+  });
+}
+
+function openWorkspaceJoin() {
+  openSheet({
+    title: "输入家庭码",
+    body: `
+      ${field({ label: "6 位家庭码", name: "code", placeholder: "例如：A3K9XQ" })}
+      <div class="notice info" style="margin-top:10px">${icon("info", 15)}<span>向空间创建者索取家庭码；加入后可以看到该空间共享日历里的日程。</span></div>
+    `,
+    foot: `<button class="btn ghost" data-cancel>取消</button><button class="btn primary" data-join>加入</button>`,
+    onMount(apiSheet) {
+      apiSheet.el.querySelector('[name="code"]').focus();
+      apiSheet.el.querySelector("[data-cancel]").addEventListener("click", () => apiSheet.close());
+      const submit = async (e) => {
+        const form = readForm(apiSheet.el);
+        if (!form.code?.trim()) {
+          toast("请输入家庭码", { type: "err" });
+          return;
+        }
+        const btn = e?.currentTarget || apiSheet.el.querySelector("[data-join]");
+        const restore = busyButton(btn, "加入中");
+        try {
+          await api("/api/workspaces/join", { method: "POST", body: { code: form.code.trim() } });
+          await loadState({ silent: true });
+          apiSheet.close();
+          window.__rerender();
+          toast("已加入空间", { type: "ok" });
+        } catch (err) {
+          restore();
+          toast(err.message, { type: "err" });
+        }
+      };
+      apiSheet.el.querySelector("[data-join]").addEventListener("click", submit);
+      apiSheet.el.querySelectorAll("input").forEach((el) => el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") submit(); }));
+    },
   });
 }
 
@@ -987,7 +1181,7 @@ function openPrivacy() {
       ${switchRow({ id: "ai_send_notes", title: "发送备注与地点", meta: "最小上下文原则，默认关闭", on: s.ai_send_notes })}
       <div class="card" style="margin-top:12px"><div class="tiny" style="line-height:1.75;color:var(--ink-2)">
         <strong style="display:block;margin-bottom:4px">数据流向</strong>
-        使用自定义 AI 服务商时，提示词与排程上下文会直接发送给你配置的服务商。官方 AI 在未授权前不会发起任何调用。密钥加密保存在服务端，不会回传到浏览器。
+        使用自定义 AI 服务商时，提示词与排程上下文会直接发送给你配置的服务商。密钥加密保存在服务端，不会回传到浏览器；个人日程数据不会上传。
       </div></div>
     `,
     foot: `<button class="btn ghost" data-cancel>取消</button><button class="btn primary" data-save>保存</button>`,

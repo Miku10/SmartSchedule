@@ -1,0 +1,109 @@
+name: release
+
+# Builds a self-contained APK (web UI bundled) and publishes it to GitHub
+# Releases. The app checks /releases/latest for updates, so a new tag here is
+# all it takes to ship an update to installed devices.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Version name (e.g. 1.2.0); defaults to the latest tag"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 platform-tools"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install pnpm
+        run: npm install -g pnpm@9
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ -n "${{ github.event.inputs.version_name }}" ]; then
+            V="${{ github.event.inputs.version_name }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          MAJOR=$(echo "$V" | cut -d. -f1)
+          MINOR=$(echo "$V" | cut -d. -f2)
+          PATCH=$(echo "$V" | cut -d. -f3)
+          CODE=$((MAJOR * 10000 + ${MINOR:-0} * 100 + ${PATCH:-0}))
+          echo "name=$V" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Build web UI
+        working-directory: smart-scheduler/web
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm build
+
+      - name: Build APK
+        working-directory: smart-scheduler/mobile/android
+        env:
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+          PUBLISH: "0"
+        run: |
+          bash release.sh
+
+      - name: Sign APK
+        id: sign
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: smart-scheduler/mobile/android
+          signingKeyBase64: ${{ secrets.ANDROID_SIGNING_KEY }}
+          alias: ${{ secrets.ANDROID_KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          keyPassword: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Rename artifact
+        run: |
+          mkdir -p out
+          cp smart-scheduler/mobile/android/*-signed.apk "out/SmartSchedule-${{ steps.ver.outputs.name }}.apk" 2>/dev/null \
+            || cp smart-scheduler/mobile/android/*.apk "out/SmartSchedule-${{ steps.ver.outputs.name }}.apk"
+          ls -lh out/
+
+      - name: Create / update release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.name }}
+          name: 智能日程助手 ${{ steps.ver.outputs.name }}
+          body: |
+            智能日程助手 ${{ steps.ver.outputs.name }}
+
+            - 界面内置在安装包内，无网络也可打开
+            - 个人日程只保存在本机，不上传服务端
+            - 家庭空间：6 位家庭码邀请成员，共享家庭日程
+            - AI 全自由配置：OpenAI 兼容 / Anthropic / Gemini / Ollama
+            - 精确本地提醒，应用关闭也能收到通知
+
+            更新方式：应用内「我的 → 检查更新」，或直接下载下方 APK 覆盖安装。
+          draft: false
+          prerelease: false
+          files: |
+            out/SmartSchedule-${{ steps.ver.outputs.name }}.apk

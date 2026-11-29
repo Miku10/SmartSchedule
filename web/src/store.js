@@ -215,10 +215,6 @@ export function notifications() {
   return state.data?.notifications || [];
 }
 
-export function official() {
-  return state.data?.official || { enabled: false, features: [] };
-}
-
 export function activeWorkspaces() {
   const set = state.filters.workspaces;
   if (!set || set.size === 0) return workspaces().map((w) => w.id);
@@ -344,7 +340,6 @@ export async function refreshStats() {
     const data = await api("/api/state");
     state.data.stats = data.stats;
     state.data.notifications = data.notifications;
-    state.data.official = data.official;
   } catch {
     /* keep the previous stats on transient errors */
   }

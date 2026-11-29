@@ -1,4 +1,4 @@
-﻿"""SQLite storage for the Smart Schedule Assistant."""
+"""SQLite storage for the Smart Schedule Assistant."""
 from __future__ import annotations
 
 import json
@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   type TEXT NOT NULL,
   color TEXT NOT NULL,
   owner_id TEXT NOT NULL,
+  invite_code TEXT UNIQUE,
   created_at TEXT NOT NULL
 );
 
@@ -101,7 +102,9 @@ CREATE TABLE IF NOT EXISTS members (
   initial TEXT NOT NULL,
   role TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active',
-  color TEXT NOT NULL DEFAULT '#64748B'
+  color TEXT NOT NULL DEFAULT '#64748B',
+  account_id TEXT,
+  created_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS calendars (
@@ -296,6 +299,7 @@ def init_db(seed: bool = True) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = connect(DB_PATH)
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
     conn.close()
     if seed:
@@ -303,6 +307,27 @@ def init_db(seed: bool = True) -> None:
 
         seed_if_empty()
     ensure_system_calendar()
+
+
+def _migrate(conn) -> None:
+    """Lightweight column migrations for databases created before a column existed."""
+    ws_cols = {r[1] for r in conn.execute("PRAGMA table_info(workspaces)").fetchall()}
+    if "invite_code" not in ws_cols:
+        # SQLite cannot add a UNIQUE column in place; add the column then the index.
+        conn.execute("ALTER TABLE workspaces ADD COLUMN invite_code TEXT")
+        conn.commit()
+        try:
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_invite ON workspaces(invite_code)")
+            conn.commit()
+        except Exception:
+            pass
+    mem_cols = {r[1] for r in conn.execute("PRAGMA table_info(members)").fetchall()}
+    if "account_id" not in mem_cols:
+        conn.execute("ALTER TABLE members ADD COLUMN account_id TEXT")
+        conn.commit()
+    if "created_at" not in mem_cols:
+        conn.execute("ALTER TABLE members ADD COLUMN created_at TEXT")
+        conn.commit()
 
 
 def ensure_system_calendar() -> None:

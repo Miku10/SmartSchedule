@@ -1,0 +1,48 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install flask pytest waitress
+      - name: Run backend tests
+        working-directory: smart-scheduler
+        env:
+          APP_DATA_DIR: ${{ runner.temp }}/ssa-data
+        run: |
+          mkdir -p "$APP_DATA_DIR"
+          python -m unittest discover -s tests -p 'test_api.py' -v
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install pnpm
+        run: npm install -g pnpm@9
+      - name: Build frontend
+        working-directory: smart-scheduler/web
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm build
+      - name: Upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: smart-scheduler/web/dist/
+          retention-days: 7

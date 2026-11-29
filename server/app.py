@@ -1,10 +1,11 @@
-﻿"""Smart Schedule Assistant — Flask API + static PWA host."""
+"""Smart Schedule Assistant — Flask API + static PWA host."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import re
+import secrets
 import time
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
@@ -58,12 +59,15 @@ from planner import (
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIST = Path(os.environ.get("WEB_DIST", BASE_DIR.parent / "web" / "dist"))
 APP_VERSION = "1.0.0"
-OFFICIAL_FEATURES = [
-    ("official_schedule", "官方 AI 排程"),
-    ("official_breakdown", "官方任务拆解"),
-    ("official_speech", "官方语音识别"),
-    ("official_daily_summary", "官方每日总结"),
-]
+
+# Supported AI API formats. Everything is user-configured (BYOK); there is no
+# official/subscription tier in this build.
+API_FORMATS = {
+    "openai": "OpenAI 兼容（/v1/chat/completions）",
+    "anthropic": "Anthropic（/v1/messages）",
+    "gemini": "Google Gemini（generateContent）",
+    "ollama": "Ollama 本地（/api/chat）",
+}
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024
@@ -108,6 +112,7 @@ def provider_out(row: dict[str, Any]) -> dict[str, Any]:
     item["is_default"] = bool(item.get("is_default"))
     item["last_test_ok"] = None if item.get("last_test_ok") is None else bool(item["last_test_ok"])
     item["has_key"] = bool(item.get("key_hint"))
+    item["provider_type"] = item.get("provider_type") or "openai"
     return item
 
 
@@ -119,37 +124,6 @@ def connection_out(row: dict[str, Any]) -> dict[str, Any]:
     item.pop("access_token", None)
     item.pop("refresh_token", None)
     return item
-
-
-def official_status(account: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Official AI is gated twice: a signed-in account AND a server entitlement.
-
-    This deployment has no official commercial backend, so even a signed-in
-    account stays closed. Local/BYOK AI is unaffected.
-    """
-    signed_in = bool(account)
-    reason = (
-        "官方服务未授权（当前无法验证服务状态）"
-        if signed_in
-        else "需要注册并登录后才能使用官方 AI 能力"
-    )
-    return {
-        "enabled": False,
-        "verified": False,
-        "requires_login": True,
-        "signed_in": signed_in,
-        "reason": reason,
-        "features": [
-            {
-                "key": key,
-                "name": name,
-                "enabled": False,
-                "message": f"官方未提供{name.replace('官方 ', '')}" if signed_in else "登录后可用（当前官方未授权）",
-            }
-            for key, name in OFFICIAL_FEATURES
-        ],
-        "checked_at": now_iso(),
-    }
 
 
 def stats() -> dict[str, Any]:
@@ -208,11 +182,20 @@ def serialize_state() -> dict[str, Any]:
     conn = get_db()
     settings = get_settings()
     account = current_account(request)
-    workspaces = rowsdict(conn.execute("SELECT * FROM workspaces ORDER BY CASE type WHEN 'personal' THEN 0 WHEN 'family' THEN 1 ELSE 2 END").fetchall())
-    for ws in workspaces:
-        ws["members"] = rowsdict(conn.execute(
-            "SELECT * FROM members WHERE workspace_id=? AND status='active'", (ws["id"],)
-        ).fetchall())
+    if account:
+        # Signed in: personal workspace + every shared space this account belongs to.
+        ws_rows = conn.execute(
+            "SELECT DISTINCT w.* FROM workspaces w LEFT JOIN members m ON m.workspace_id=w.id "
+            "WHERE w.type='personal' OR (m.account_id=? AND m.status='active') "
+            "ORDER BY CASE w.type WHEN 'personal' THEN 0 WHEN 'family' THEN 1 ELSE 2 END",
+            (account["id"],),
+        ).fetchall()
+    else:
+        ws_rows = conn.execute(
+            "SELECT * FROM workspaces WHERE type='personal' "
+            "ORDER BY CASE type WHEN 'personal' THEN 0 WHEN 'family' THEN 1 ELSE 2 END"
+        ).fetchall()
+    workspaces = [workspace_out(r, account) for r in ws_rows]
     if account:
         user = {
             "id": account["id"],
@@ -241,7 +224,7 @@ def serialize_state() -> dict[str, Any]:
         "tasks": [task_out(r) for r in conn.execute("SELECT * FROM tasks ORDER BY CASE status WHEN 'done' THEN 1 ELSE 0 END, due_at IS NULL, due_at").fetchall()],
         "providers": [provider_out(r) for r in conn.execute("SELECT * FROM providers ORDER BY is_default DESC, created_at").fetchall()],
         "connections": [connection_out(r) for r in conn.execute("SELECT * FROM connections ORDER BY CASE provider WHEN 'device' THEN 0 WHEN 'ics' THEN 1 WHEN 'google' THEN 2 ELSE 3 END").fetchall()],
-        "official": official_status(account),
+        "official": {"enabled": False, "removed": True},
         "stats": stats(),
         "notifications": rowsdict(conn.execute("SELECT * FROM notifications ORDER BY created_at DESC LIMIT 20").fetchall()),
     }
@@ -895,13 +878,26 @@ def search():
 # ---------------------------------------------------------------------------
 
 
-def provider_endpoint(base_url: str, suffix: str) -> str:
+def provider_endpoint(base_url: str, suffix: str, fmt: str = "openai") -> str:
+    """Join a user-supplied base URL with the endpoint suffix for the format.
+
+    Accepts any of these shapes and normalizes them:
+      https://host            -> host + /v1/chat/completions (openai)
+      https://host/v1         -> host/v1/chat/completions
+      https://host/v1/chat/completions -> used as-is (trailing resource dropped)
+    """
     base = base_url.rstrip("/")
-    if base.endswith("/chat/completions") or base.endswith("/models"):
-        base = base.rsplit("/", 1)[0]
-    if base.endswith("/v1"):
+    for known in ("/chat/completions", "/messages", "/generateContent", "/api/chat", "/models"):
+        if base.lower().endswith(known):
+            base = base[: -len(known)]
+            break
+    if fmt == "gemini":
+        if re.search(r"/v\d+(?:beta)?$|/v1beta$", base, re.I):
+            return base + suffix
+        return base + "/v1beta" + suffix
+    if fmt == "ollama":
         return base + suffix
-    if re.search(r"/v\d+$", base):
+    if base.endswith("/v1") or re.search(r"/v\d+$", base):
         return base + suffix
     return base + "/v1" + suffix
 
@@ -912,6 +908,9 @@ def create_provider():
     name = clean_text(data.get("name"), 60) or "自定义服务"
     base_url = clean_text(data.get("base_url"), 300).rstrip("/")
     model = clean_text(data.get("model"), 100)
+    fmt = clean_text(data.get("provider_type"), 20).lower() or "openai"
+    if fmt not in API_FORMATS:
+        fmt = "openai"
     if not base_url.startswith(("https://", "http://")):
         raise ValueError("接口地址必须以 https:// 或 http:// 开头")
     if not model:
@@ -936,11 +935,11 @@ def create_provider():
         conn.execute(
             "INSERT INTO providers(id,name,provider_type,base_url,model,api_key_enc,key_hint,is_default,temperature,"
             "max_tokens,timeout,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (pid, name, "openai_compatible", base_url, model, crypto.encrypt(api_key), crypto.hint(api_key),
+            (pid, name, fmt, base_url, model, crypto.encrypt(api_key) if api_key else None, crypto.hint(api_key) if api_key else "",
              is_default, temperature, max_tokens, int(data.get("timeout", 45)), now_iso()),
         )
         row = conn.execute("SELECT * FROM providers WHERE id=?", (pid,)).fetchone()
-    audit("ai.provider.create", {"id": pid, "name": name, "base_url": base_url})
+    audit("ai.provider.create", {"id": pid, "name": name, "base_url": base_url, "format": fmt})
     return jsonify({"provider": provider_out(dict(row))}), 201
 
 
@@ -954,6 +953,9 @@ def update_provider(pid: str):
     base_url = clean_text(data.get("base_url", row["base_url"]), 300).rstrip("/")
     if not base_url.startswith(("https://", "http://")):
         raise ValueError("接口地址格式不正确")
+    fmt = clean_text(data.get("provider_type", row["provider_type"]), 20).lower() or "openai"
+    if fmt not in API_FORMATS:
+        fmt = "openai"
     api_key_enc = row["api_key_enc"]
     key_hint = row["key_hint"]
     if data.get("api_key"):
@@ -965,8 +967,8 @@ def update_provider(pid: str):
         if data.get("is_default"):
             c.execute("UPDATE providers SET is_default=0")
         c.execute(
-            "UPDATE providers SET name=?,base_url=?,model=?,api_key_enc=?,key_hint=?,is_default=?,temperature=?,max_tokens=? WHERE id=?",
-            (clean_text(data.get("name", row["name"]), 60), base_url, clean_text(data.get("model", row["model"]), 100),
+            "UPDATE providers SET name=?,provider_type=?,base_url=?,model=?,api_key_enc=?,key_hint=?,is_default=?,temperature=?,max_tokens=? WHERE id=?",
+            (clean_text(data.get("name", row["name"]), 60), fmt, base_url, clean_text(data.get("model", row["model"]), 100),
              api_key_enc, key_hint, 1 if data.get("is_default", row["is_default"]) else 0,
              float(data.get("temperature", row["temperature"])), int(data.get("max_tokens", row["max_tokens"])), pid),
         )
@@ -992,44 +994,80 @@ def test_provider(pid: str):
     row = conn.execute("SELECT * FROM providers WHERE id=?", (pid,)).fetchone()
     if not row:
         abort(404)
+    fmt = (row["provider_type"] or "openai").lower()
     key = crypto.decrypt(row["api_key_enc"])
-    if not key:
+    if fmt != "ollama" and not key:
         return jsonify({"ok": False, "message": "尚未填写 API Key"}), 400
     start = time.time()
     ok = False
     message = ""
     model_count = None
     try:
-        resp = requests.get(
-            provider_endpoint(row["base_url"], "/models"),
-            headers={"Authorization": f"Bearer {key}"},
-            timeout=min(20, int(row["timeout"] or 20)),
-        )
-        if resp.status_code == 200:
-            ok = True
-            try:
-                model_count = len(resp.json().get("data", []))
-            except Exception:
-                model_count = None
-            message = "连接成功，密钥有效"
-        else:
-            # Some compatible gateways don't expose /models; try a tiny completion.
-            resp2 = requests.post(
-                provider_endpoint(row["base_url"], "/chat/completions"),
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        timeout = min(20, int(row["timeout"] or 20))
+        if fmt == "anthropic":
+            url = provider_endpoint(row["base_url"], "/messages", fmt)
+            resp = requests.post(
+                url,
+                headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
                 json={"model": row["model"], "messages": [{"role": "user", "content": "回复 OK"}], "max_tokens": 8},
-                timeout=min(30, int(row["timeout"] or 30)),
+                timeout=timeout,
             )
-            if resp2.status_code == 200:
+            if resp.status_code == 200:
                 ok = True
                 message = "连接成功，模型可用"
             else:
-                detail = ""
+                message = _api_error(resp)
+        elif fmt == "gemini":
+            url = provider_endpoint(row["base_url"], f"/models/{row['model']}:generateContent", fmt)
+            resp = requests.post(
+                url,
+                headers={"x-goog-api-key": key},
+                json={"contents": [{"parts": [{"text": "回复 OK"}]}]},
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                ok = True
+                message = "连接成功，模型可用"
+            else:
+                message = _api_error(resp)
+        elif fmt == "ollama":
+            url = provider_endpoint(row["base_url"], "/api/tags", fmt)
+            resp = requests.get(url, timeout=timeout)
+            if resp.status_code == 200:
+                ok = True
                 try:
-                    detail = resp2.json().get("error", {}).get("message", "")
+                    model_count = len(resp.json().get("models", []))
                 except Exception:
-                    detail = resp2.text[:160]
-                message = f"连接失败（HTTP {resp2.status_code}）{('：' + detail) if detail else ''}"[:240]
+                    model_count = None
+                message = "连接成功"
+            else:
+                message = _api_error(resp)
+        else:
+            resp = requests.get(
+                provider_endpoint(row["base_url"], "/models", fmt),
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                ok = True
+                try:
+                    model_count = len(resp.json().get("data", []))
+                except Exception:
+                    model_count = None
+                message = "连接成功，密钥有效"
+            else:
+                # Some gateways don't expose /models; try a tiny completion.
+                resp2 = requests.post(
+                    provider_endpoint(row["base_url"], "/chat/completions", fmt),
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={"model": row["model"], "messages": [{"role": "user", "content": "回复 OK"}], "max_tokens": 8},
+                    timeout=min(30, int(row["timeout"] or 30)),
+                )
+                if resp2.status_code == 200:
+                    ok = True
+                    message = "连接成功，模型可用"
+                else:
+                    message = _api_error(resp2)
     except requests.RequestException as exc:
         message = f"网络错误：{exc.__class__.__name__}"
     latency = int((time.time() - start) * 1000)
@@ -1047,8 +1085,9 @@ def default_provider() -> dict[str, Any] | None:
 
 
 def call_llm(provider: dict[str, Any], prompt: str, constraints: dict[str, Any], local_plan: dict[str, Any]) -> dict[str, Any]:
+    fmt = (provider.get("provider_type") or "openai").lower()
     key = crypto.decrypt(provider["api_key_enc"])
-    if not key:
+    if fmt != "ollama" and not key:
         raise ValueError("API Key 为空")
     now = datetime.now()
     busy = []
@@ -1074,26 +1113,88 @@ def call_llm(provider: dict[str, Any], prompt: str, constraints: dict[str, Any],
 输出 JSON 结构：
 {{"summary":"一句话说明","blocks":[{{"title":"任务名","start_at":"YYYY-MM-DDTHH:MM","end_at":"YYYY-MM-DDTHH:MM","workspace_id":"ws_work","priority":"high|normal|low","reason":"安排理由，40字内","status":"recommended"}}],"unscheduled":[{{"title":"任务名","reason":"原因"}}],"conflicts":[{{"title":"任务名","detail":"冲突说明"}}]}}
 时间必须落在排程范围内，且不能与已有日程重叠。每个任务块不超过 120 分钟。"""
-    resp = requests.post(
-        provider_endpoint(provider["base_url"], "/chat/completions"),
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        json={
+    temperature = float(provider["temperature"] or 0.3)
+    max_tokens = int(provider["max_tokens"] or 1200)
+    timeout = min(90, int(provider["timeout"] or 45))
+
+    if fmt == "anthropic":
+        url = provider_endpoint(provider["base_url"], "/messages", fmt)
+        resp = requests.post(
+            url,
+            headers={
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": provider["model"],
+                "system": system,
+                "messages": [{"role": "user", "content": user}],
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            raise ValueError(_api_error(resp))
+        data = resp.json()
+        text = "".join(
+            part.get("text", "") for part in data.get("content", []) if part.get("type") == "text"
+        )
+        usage = data.get("usage")
+    elif fmt == "gemini":
+        url = provider_endpoint(provider["base_url"], f"/models/{provider['model']}:generateContent", fmt)
+        resp = requests.post(
+            url,
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json={
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            raise ValueError(_api_error(resp))
+        data = resp.json()
+        text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+        usage = data.get("usageMetadata")
+    elif fmt == "ollama":
+        url = provider_endpoint(provider["base_url"], "/api/chat", fmt)
+        payload = {
             "model": provider["model"],
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "temperature": float(provider["temperature"] or 0.3),
-            "max_tokens": int(provider["max_tokens"] or 1200),
-        },
-        timeout=min(90, int(provider["timeout"] or 45)),
-    )
-    if resp.status_code != 200:
-        try:
-            detail = resp.json().get("error", {}).get("message", "")
-        except Exception:
-            detail = resp.text[:160]
-        raise ValueError(f"服务商返回 HTTP {resp.status_code}{('：' + detail) if detail else ''}")
-    data = resp.json()
-    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-    text = str(content).strip()
+            "stream": False,
+        }
+        if temperature:
+            payload["options"] = {"temperature": temperature}
+        resp = requests.post(url, json=payload, timeout=timeout)
+        if resp.status_code != 200:
+            raise ValueError(_api_error(resp))
+        data = resp.json()
+        text = data.get("message", {}).get("content", "")
+        usage = {"prompt_tokens": data.get("prompt_eval_count"), "completion_tokens": data.get("eval_count")}
+    else:
+        # openai-compatible: OpenAI, DeepSeek, 通义, Moonshot, GLM, 中转站…
+        url = provider_endpoint(provider["base_url"], "/chat/completions", fmt)
+        resp = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json={
+                "model": provider["model"],
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            raise ValueError(_api_error(resp))
+        data = resp.json()
+        text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        usage = data.get("usage")
+
+    text = str(text or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -1103,8 +1204,25 @@ def call_llm(provider: dict[str, Any], prompt: str, constraints: dict[str, Any],
     parsed = json.loads(text[lo:hi + 1])
     parsed["model"] = provider["model"]
     parsed["provider_name"] = provider["name"]
-    parsed["usage"] = data.get("usage")
+    parsed["usage"] = usage
     return parsed
+
+
+def _api_error(resp) -> str:
+    """Normalize an error body from any LLM API into a short message."""
+    try:
+        data = resp.json()
+    except Exception:
+        detail = resp.text[:160]
+    else:
+        err = data.get("error")
+        if isinstance(err, dict):
+            detail = err.get("message", "")
+        elif isinstance(err, str):
+            detail = err
+        else:
+            detail = data.get("message", "")
+    return f"服务商返回 HTTP {resp.status_code}{('：' + detail) if detail else ''}"[:240]
 
 
 @app.route("/api/ai/plan", methods=["POST"])
@@ -1173,7 +1291,6 @@ def ai_plan():
             warning = f"自定义 AI 调用失败（{str(exc)[:120]}），已回退到本地排程引擎"
     plan.pop("_context_events", None)
     plan["warning"] = warning
-    plan["official"] = False
     with tx() as c:
         c.execute(
             "INSERT INTO ai_runs(id,prompt,constraints,plan,status,source,model,warning,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -1287,13 +1404,8 @@ def ai_history():
     return jsonify({"runs": rows})
 
 
-@app.route("/api/official/status")
-def official_route():
-    return jsonify(official_status(current_account(request)))
-
-
 # ---------------------------------------------------------------------------
-# Account: optional for everything except official AI
+# Account: optional for everything; AI is fully BYOK
 # ---------------------------------------------------------------------------
 
 
@@ -1314,7 +1426,7 @@ def account_session():
     return jsonify({
         "signed_in": bool(account),
         "account": public_account(account) if account else None,
-        "official": official_status(account),
+        "official": {"enabled": False, "removed": True},
     })
 
 
@@ -1331,7 +1443,7 @@ def account_register():
     response = jsonify({
         "signed_in": True,
         "account": public_account(account),
-        "official": official_status(account),
+        "official": {"enabled": False, "removed": True},
     })
     set_session_cookie(response, token)
     return response, 201
@@ -1348,7 +1460,7 @@ def account_login():
     response = jsonify({
         "signed_in": True,
         "account": public_account(account),
-        "official": official_status(account),
+        "official": {"enabled": False, "removed": True},
     })
     set_session_cookie(response, token)
     return response
@@ -1358,7 +1470,7 @@ def account_login():
 def account_logout():
     drop_session(request.cookies.get(SESSION_COOKIE) or "")
     audit("account.logout", {})
-    response = jsonify({"signed_in": False, "account": None, "official": official_status(None)})
+    response = jsonify({"signed_in": False, "account": None, "official": {"enabled": False, "removed": True}})
     response.delete_cookie(SESSION_COOKIE, path="/")
     return response
 
@@ -1371,7 +1483,7 @@ def account_profile():
     data = request.get_json(force=True) or {}
     updated = update_profile(account["id"], data)
     audit("account.profile", {"id": account["id"]})
-    return jsonify({"signed_in": True, "account": public_account(updated), "official": official_status(updated)})
+    return jsonify({"signed_in": True, "account": public_account(updated), "official": {"enabled": False, "removed": True}})
 
 
 @app.route("/api/profile", methods=["PATCH"])
@@ -1399,22 +1511,181 @@ def local_profile():
     return jsonify({"user": serialize_state()["user"], "settings": get_settings()})
 
 
-@app.route("/api/official/invoke", methods=["POST"])
-def official_invoke():
-    """Every official capability requires login AND a server-side entitlement."""
+# ---------------------------------------------------------------------------
+# Family / shared workspaces: invite codes + joining (login required)
+# ---------------------------------------------------------------------------
+
+INVITE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"  # no 0/O/1/I/L: easy to read aloud
+
+
+def _ws_member_ids(ws_id: str) -> set[str]:
+    return {
+        r["account_id"]
+        for r in get_db().execute(
+            "SELECT account_id FROM members WHERE workspace_id=? AND status='active'", (ws_id,)
+        ).fetchall()
+    }
+
+
+def _generate_invite_code() -> str:
+    for _ in range(50):
+        code = "".join(secrets.choice(INVITE_ALPHABET) for _ in range(6))
+        if not get_db().execute("SELECT 1 FROM workspaces WHERE invite_code=?", (code,)).fetchone():
+            return code
+    raise ValueError("邀请码生成失败，请重试")
+
+
+def require_account() -> dict[str, Any]:
     account = current_account(request)
     if not account:
-        return jsonify({
-            "ok": False,
-            "error": "需要注册并登录后才能使用官方 AI 能力",
-            "code": "login_required",
-        }), 401
-    return jsonify({
-        "ok": False,
-        "error": "官方服务未授权（当前无法验证服务状态）",
-        "code": "not_entitled",
-        "features": official_status(account)["features"],
-    }), 403
+        raise ValueError("请先登录后再使用家庭空间")
+    return account
+
+
+def workspace_out(row: dict[str, Any], account: dict[str, Any] | None = None) -> dict[str, Any]:
+    item = dict(row)
+    members = rowsdict(get_db().execute(
+        "SELECT * FROM members WHERE workspace_id=? AND status='active' ORDER BY created_at", (item["id"],)
+    ).fetchall())
+    item["members"] = members
+    item["is_owner"] = bool(account and item.get("owner_id") == account["id"])
+    if item["is_owner"]:
+        item["invite_code"] = item.get("invite_code")
+    else:
+        # Only the owner may see (and rotate) the invite code.
+        item.pop("invite_code", None)
+    return item
+
+
+@app.route("/api/workspaces", methods=["POST"])
+def create_workspace():
+    account = require_account()
+    data = request.get_json(force=True) or {}
+    name = clean_text(data.get("name"), 40)
+    if not name:
+        raise ValueError("请填写空间名称")
+    ws_type = data.get("type") if data.get("type") in ("family", "work") else "family"
+    color = clean_text(data.get("color"), 16) or ("#0f766e" if ws_type == "family" else "#b45309")
+    code = _generate_invite_code()
+    ws_id = new_id("ws")
+    with tx() as c:
+        c.execute(
+            "INSERT INTO workspaces(id,name,type,color,owner_id,invite_code,created_at) VALUES(?,?,?,?,?,?,?)",
+            (ws_id, name, ws_type, color, account["id"], code, now_iso()),
+        )
+        c.execute(
+            "INSERT INTO members(id,workspace_id,name,initial,role,status,color,account_id,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (new_id("mem"), ws_id, account["nickname"], account["initial"], "owner", "active",
+             "#2b52cc", account["id"], now_iso()),
+        )
+        c.execute(
+            "INSERT INTO calendars(id,workspace_id,name,color,source,readonly,visible,is_default,sync_mode,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (new_id("cal"), ws_id, f"{name}共享", color, "app", 0, 1, 1, "two_way", now_iso()),
+        )
+    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
+    audit("workspace.create", {"id": ws_id, "type": ws_type})
+    return jsonify({"workspace": workspace_out(dict(row), account)}), 201
+
+
+@app.route("/api/workspaces/join", methods=["POST"])
+def join_workspace():
+    account = require_account()
+    data = request.get_json(force=True) or {}
+    code = clean_text(data.get("code"), 10).upper().replace(" ", "")
+    if len(code) != 6:
+        raise ValueError("请输入 6 位家庭码")
+    row = get_db().execute("SELECT * FROM workspaces WHERE invite_code=?", (code,)).fetchone()
+    if not row:
+        raise ValueError("家庭码不存在，请核对后重试")
+    existing = get_db().execute(
+        "SELECT * FROM members WHERE workspace_id=? AND account_id=?", (row["id"], account["id"])
+    ).fetchone()
+    if existing:
+        if existing["status"] == "active":
+            raise ValueError("你已在该空间中")
+        with tx() as c:
+            c.execute("UPDATE members SET status='active' WHERE id=?", (existing["id"],))
+    else:
+        with tx() as c:
+            c.execute(
+                "INSERT INTO members(id,workspace_id,name,initial,role,status,color,account_id,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (new_id("mem"), row["id"], account["nickname"], account["initial"], "member", "active",
+                 "#64748b", account["id"], now_iso()),
+            )
+    audit("workspace.join", {"workspace_id": row["id"]})
+    return jsonify({"workspace": workspace_out(dict(row), account)})
+
+
+@app.route("/api/workspaces/<ws_id>/invite", methods=["POST"])
+def regenerate_invite(ws_id: str):
+    account = require_account()
+    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
+    if not row:
+        abort(404)
+    if row["owner_id"] != account["id"]:
+        return jsonify({"error": "只有空间创建者可以重新生成家庭码"}), 403
+    code = _generate_invite_code()
+    with tx() as c:
+        c.execute("UPDATE workspaces SET invite_code=? WHERE id=?", (code, ws_id))
+    audit("workspace.invite.rotate", {"workspace_id": ws_id})
+    return jsonify({"invite_code": code})
+
+
+@app.route("/api/workspaces/<ws_id>/leave", methods=["POST"])
+def leave_workspace(ws_id: str):
+    account = require_account()
+    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
+    if not row:
+        abort(404)
+    if row["owner_id"] == account["id"]:
+        raise ValueError("创建者不能退出自己的空间；可删除空间或转让后退出")
+    with tx() as c:
+        c.execute(
+            "UPDATE members SET status='left' WHERE workspace_id=? AND account_id=?",
+            (ws_id, account["id"]),
+        )
+    audit("workspace.leave", {"workspace_id": ws_id})
+    return jsonify({"ok": True})
+
+
+@app.route("/api/workspaces/<ws_id>", methods=["DELETE"])
+def delete_workspace(ws_id: str):
+    account = require_account()
+    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
+    if not row:
+        abort(404)
+    if row["owner_id"] != account["id"]:
+        return jsonify({"error": "只有空间创建者可以删除空间"}), 403
+    if row["type"] == "personal":
+        raise ValueError("个人空间不能删除")
+    with tx() as c:
+        c.execute("DELETE FROM members WHERE workspace_id=?", (ws_id,))
+        c.execute("DELETE FROM calendars WHERE workspace_id=?", (ws_id,))
+        c.execute("DELETE FROM workspaces WHERE id=?", (ws_id,))
+    audit("workspace.delete", {"workspace_id": ws_id})
+    return jsonify({"ok": True})
+
+
+@app.route("/api/workspaces/<ws_id>/members/<mid>", methods=["DELETE"])
+def remove_member(ws_id: str, mid: str):
+    account = require_account()
+    row = get_db().execute("SELECT * FROM workspaces WHERE id=?", (ws_id,)).fetchone()
+    if not row:
+        abort(404)
+    if row["owner_id"] != account["id"]:
+        return jsonify({"error": "只有空间创建者可以移除成员"}), 403
+    member = get_db().execute("SELECT * FROM members WHERE id=? AND workspace_id=?", (mid, ws_id)).fetchone()
+    if not member:
+        abort(404)
+    if member["role"] == "owner":
+        raise ValueError("不能移除空间创建者")
+    with tx() as c:
+        c.execute("UPDATE members SET status='left' WHERE id=?", (mid,))
+    audit("workspace.member.remove", {"workspace_id": ws_id, "member_id": mid})
+    return jsonify({"ok": True})
 
 
 # ---------------------------------------------------------------------------

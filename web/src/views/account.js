@@ -1,9 +1,9 @@
-﻿/* Account + guest profile sheets: local profile, register, login, official gate. */
+﻿/* Account + guest profile sheets: local profile, register, login. */
 
 import { icon } from "../icons.js";
 import { busyButton, field, openSheet, readForm, switchRow } from "../ui.js";
 import { escapeHtml, toast, api } from "../utils.js";
-import { loadState, official, providers, saveSettings, settings, state } from "../store.js";
+import { loadState, saveSettings, settings, state } from "../store.js";
 
 const AVATAR_COLORS = ["#2b52cc", "#0f766e", "#b42318", "#7c3aed", "#b45309", "#0f172a"];
 
@@ -102,12 +102,11 @@ export function openAccountSheet() {
       <div class="card">
         <div class="hstack"><span style="width:34px;height:34px;border-radius:10px;background:#eef2f7;display:grid;place-items:center;color:#475569">${icon("user", 18)}</span>
           <div class="grow"><div style="font-size:14px;font-weight:600">不登录也能用</div>
-            <div class="tiny muted">日程、待办、本地 AI 排程、系统日历、ICS 都不需要账号。</div></div>
+            <div class="tiny muted">日程、待办、AI 排程、系统日历、ICS 都不需要账号，个人数据只保存在本机。</div></div>
         </div>
         <div class="hr"></div>
         <div class="tiny" style="line-height:1.7;color:var(--ink-2)">
-          注册登录后可以：使用<strong>官方 AI 能力</strong>（需官方服务端授权）、在设备间同步账号资料。
-          当前部署没有官方服务端授权，登录后官方能力仍会显示“未授权”。
+          注册登录后可以：使用<strong>家庭 / 工作空间</strong>（家庭码邀请、成员共享）。
         </div>
       </div>
       <div class="btn-row" style="margin-top:14px">
@@ -158,8 +157,7 @@ export function openLoginForm() {
           const res = await api("/api/account/login", { method: "POST", body: form });
           state.data.signed_in = true;
           state.data.account = res.account;
-          state.data.official = res.official;
-          await loadState({ silent: true });
+                    await loadState({ silent: true });
           apiSheet.close();
           window.__rerender();
           toast(`已登录：${res.account.nickname}`, { type: "ok" });
@@ -183,7 +181,7 @@ export function openRegisterForm() {
       ${field({ label: "邮箱", name: "email", type: "email", placeholder: "name@example.com" })}
       ${field({ label: "密码", name: "password", type: "password", placeholder: "至少 6 位" })}
       <div data-error></div>
-      <div class="notice info" style="margin-top:10px">${icon("info", 15)}<span>账号只用于官方 AI 能力与资料同步。注册后官方能力仍需官方服务端授权，当前显示“未授权”。</span></div>
+      <div class="notice info" style="margin-top:10px">${icon("info", 15)}<span>账号只用于家庭 / 工作空间与成员共享；个人日程数据不上传服务端。</span></div>
     `,
     foot: `<button class="btn ghost" data-back>返回</button><button class="btn primary" data-submit>注册并登录</button>`,
     onMount(apiSheet) {
@@ -206,8 +204,7 @@ export function openRegisterForm() {
           const res = await api("/api/account/register", { method: "POST", body: form });
           state.data.signed_in = true;
           state.data.account = res.account;
-          state.data.official = res.official;
-          await loadState({ silent: true });
+                    await loadState({ silent: true });
           apiSheet.close();
           window.__rerender();
           toast("注册成功，已登录", { type: "ok" });
@@ -232,12 +229,12 @@ function openAccountDetail() {
         <div class="grow">
           <div style="font-size:16px;font-weight:700">${escapeHtml(acct.nickname)}</div>
           <div class="tiny muted">${escapeHtml(acct.email)}</div>
-          <div class="hstack" style="margin-top:6px;gap:6px"><span class="pill ok">已登录</span><span class="pill">官方能力未授权</span></div>
+          <div class="hstack" style="margin-top:6px;gap:6px"><span class="pill ok">已登录</span></div>
         </div>
       </div>
       ${field({ label: "昵称", name: "nickname", value: acct.nickname })}
       ${field({ label: "邮箱", name: "email", value: acct.email, type: "email" })}
-      <div class="notice info">${icon("info", 15)}<span>登录状态只影响官方 AI 能力与账号资料；日程数据仍保存在本机。</span></div>
+      <div class="notice info">${icon("info", 15)}<span>登录用于家庭 / 工作空间共享；个人日程数据不上传服务端。</span></div>
       <button class="btn danger block" style="margin-top:16px" data-logout>退出登录</button>
     `,
     foot: `<button class="btn ghost" data-cancel>取消</button><button class="btn primary" data-save>保存资料</button>`,
@@ -270,50 +267,6 @@ function openAccountDetail() {
         } catch (err) {
           toast(err.message, { type: "err" });
         }
-      });
-    },
-  });
-}
-
-/* ------------------------------ official gate ------------------------------ */
-
-export function openOfficialGate() {
-  const info = official();
-  const loggedIn = signedIn();
-  openSheet({
-    title: "官方 AI 服务",
-    key: "official-gate",
-    body: `
-      <div class="card">
-        <div class="notice ${loggedIn ? "danger" : "info"}">
-          ${icon(loggedIn ? "warning" : "lock", 15)}
-          <span>${loggedIn
-            ? "已登录，但官方服务端未授权，官方能力仍然不可用。"
-            : "官方 AI 能力需要注册并登录后才能使用。"}</span>
-        </div>
-        <div style="margin-top:12px">
-          ${(info.features || []).map((f) => `<div class="row">
-            <div class="grow"><div class="title" style="font-size:13.5px">${escapeHtml(f.name)}</div>
-              <div class="meta">${escapeHtml(f.message)}</div></div>
-            <span class="pill">${loggedIn ? "未授权" : "需登录"}</span>
-          </div>`).join("")}
-        </div>
-      </div>
-      <div class="card">
-        <div class="tiny" style="line-height:1.7;color:var(--ink-2)">
-          不使用官方能力完全不影响使用：自定义 AI 服务商（自带 Key）与本地排程引擎都可以直接用。
-          官方套餐入口预留但不展示虚构价格、额度或可用模型。
-        </div>
-      </div>
-    `,
-    foot: loggedIn
-      ? `<button class="btn ghost" data-close>知道了</button>`
-      : `<button class="btn ghost" data-close>暂不登录</button><button class="btn primary" data-login>去登录</button>`,
-    onMount(apiSheet) {
-      apiSheet.el.querySelector("[data-close]").addEventListener("click", () => apiSheet.close());
-      apiSheet.el.querySelector("[data-login]")?.addEventListener("click", () => {
-        apiSheet.close();
-        openAccountSheet();
       });
     },
   });

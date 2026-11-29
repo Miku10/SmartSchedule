@@ -4,7 +4,6 @@ import { icon } from "../icons.js";
 import { escapeHtml, fmtDuration, fmtTime, minutesBetween, parseDate, toast, today, ymd, addDays } from "../utils.js";
 import { applyPlan, openTasks, requestPlan, state, workspaces, workspace, providers } from "../store.js";
 import { openSheet, busyButton, readForm } from "../ui.js";
-import { openOfficialGate, signedIn } from "./account.js";
 
 const EXAMPLES = [
   "明天下午要完成项目方案，大约需要两小时；16:00 接孩子；晚上想运动一小时，尽量不要安排太晚。",
@@ -47,20 +46,7 @@ export function renderAI() {
       ${EXAMPLES.map((e, i) => `<button class="example" data-example="${i}">“${escapeHtml(e)}”</button>`).join("")}
     </div>
 
-    <div class="section">
-      <div class="section-head"><h2>官方 AI 能力</h2></div>
-      <div class="card" style="padding:6px 14px">
-        <div class="row tap" data-official-gate>
-          <span class="avatar" style="background:#cbd5e1;width:30px;height:30px;font-size:12px">${icon("cloud", 15)}</span>
-          <div class="grow">
-            <div class="title">官方 AI 排程 / 拆解 / 语音 / 总结</div>
-            <div class="meta">${signedIn() ? "已登录 · 官方服务端未授权" : "需要注册并登录后才能使用"}</div>
-          </div>
-          <span class="pill">${signedIn() ? "未授权" : "需登录"}</span>
-        </div>
-      </div>
-      <p class="tiny muted" style="margin:8px 4px 0;line-height:1.6">上面的排程使用的是${providers().length ? "你配置的自定义 AI 服务商" : "内置本地排程引擎"}，不依赖账号。</p>
-    </div>
+    <p class="tiny muted" style="margin:8px 4px 0;line-height:1.6">上面的排程使用的是${providers().length ? "你配置的自定义 AI 服务商" : "内置本地排程引擎"}，不依赖账号，不联网。</p>
 
     <div class="section" id="plan-area">${renderPlanArea(plan)}</div>
   `;
@@ -201,8 +187,6 @@ export function bindAI(root, opts = {}) {
   });
 
   root.querySelector("[data-regen]")?.addEventListener("click", generate);
-
-  root.querySelector("[data-official-gate]")?.addEventListener("click", () => openOfficialGate());
 
   root.querySelectorAll("[data-nudge]").forEach((btn) => {
     btn.addEventListener("click", () => {
