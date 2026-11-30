@@ -122,10 +122,16 @@ final class DeviceCalendar {
         return out;
     }
 
-    /** Candidate calendars, most suitable first: explicit choice, primary, others. */
+    /**
+     * Candidate calendars, most suitable first: explicit choice, primary, others.
+     *
+     * <p>Deliberately no SQL filter on access level: 小米/OPPO/vivo 的日历提供方会
+     * 把本地日历报成 0（未知），用 SQL 过滤会把它们全部漏掉，写入就"失败"了。
+     * 权限判断改在 Java 侧做，并且把未知(0)的日历也当作候选，真正插入失败再跳过。
+     */
     static List<Long> writableCalendars(Context context, long preferred) {
         List<Long> ids = new ArrayList<Long>();
-        if (preferred > 0 && isWritable(context, preferred)) {
+        if (preferred > 0) {
             ids.add(preferred);
         }
         ContentResolver cr = context.getContentResolver();
@@ -134,21 +140,74 @@ final class DeviceCalendar {
                 CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL,
                 CalendarContract.Calendars.IS_PRIMARY,
         };
-        String selection = CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL + ">=?";
-        String[] args = {String.valueOf(CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR)};
-        try (Cursor c = cr.query(CalendarContract.Calendars.CONTENT_URI, projection, selection, args,
-                CalendarContract.Calendars.IS_PRIMARY + " DESC, " + CalendarContract.Calendars._ID + " ASC")) {
+        List<Long> primary = new ArrayList<Long>();
+        List<Long> writable = new ArrayList<Long>();
+        List<Long> unknown = new ArrayList<Long>();
+        List<Long> readonly = new ArrayList<Long>();
+        try (Cursor c = cr.query(CalendarContract.Calendars.CONTENT_URI, projection, null, null, null)) {
             if (c != null) {
                 while (c.moveToNext()) {
                     long id = c.getLong(0);
-                    if (!ids.contains(id)) {
-                        ids.add(id);
+                    int access = c.getInt(1);
+                    boolean isPrimary = c.getColumnCount() > 2 && c.getInt(2) == 1;
+                    if (access >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR) {
+                        if (isPrimary) {
+                            primary.add(id);
+                        } else {
+                            writable.add(id);
+                        }
+                    } else if (access == 0) {
+                        // Provider did not report an access level — worth trying.
+                        unknown.add(id);
+                    } else {
+                        readonly.add(id);
                     }
                 }
             }
         } catch (Exception ignored) {
         }
+        for (List<Long> group : new List[]{primary, writable, unknown, readonly}) {
+            for (Long id : group) {
+                if (id != null && id > 0 && !ids.contains(id)) {
+                    ids.add(id);
+                }
+            }
+        }
         return ids;
+    }
+
+    /**
+     * Creates a local calendar owned by this app. Used when the phone has no
+     * writable calendar at all (fresh MIUI / ColorOS installs often start with
+     * only read-only subscribed calendars).
+     */
+    static long createLocalCalendar(Context context) {
+        ContentResolver cr = context.getContentResolver();
+        Uri uri = CalendarContract.Calendars.CONTENT_URI.buildUpon()
+                .appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
+                .appendQueryParameter(CalendarContract.Calendars.ACCOUNT_NAME, "智能日程助手")
+                .appendQueryParameter(CalendarContract.Calendars.ACCOUNT_TYPE,
+                        CalendarContract.ACCOUNT_TYPE_LOCAL)
+                .build();
+        ContentValues values = new ContentValues();
+        values.put(CalendarContract.Calendars.ACCOUNT_NAME, "智能日程助手");
+        values.put(CalendarContract.Calendars.ACCOUNT_TYPE, CalendarContract.ACCOUNT_TYPE_LOCAL);
+        values.put(CalendarContract.Calendars.NAME, "smart-schedule");
+        values.put(CalendarContract.Calendars.CALENDAR_DISPLAY_NAME, "智能日程");
+        values.put(CalendarContract.Calendars.CALENDAR_COLOR, 0xFF2B52CC);
+        values.put(CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL,
+                CalendarContract.Calendars.CAL_ACCESS_OWNER);
+        values.put(CalendarContract.Calendars.OWNER_ACCOUNT, "智能日程助手");
+        values.put(CalendarContract.Calendars.VISIBLE, 1);
+        values.put(CalendarContract.Calendars.SYNC_EVENTS, 1);
+        try {
+            Uri created = cr.insert(uri, values);
+            if (created != null) {
+                return ContentUris.parseId(created);
+            }
+        } catch (Exception ignored) {
+        }
+        return -1;
     }
 
     private static boolean isWritable(Context context, long calendarId) {
@@ -184,14 +243,24 @@ final class DeviceCalendar {
             }
             List<Long> candidates = writableCalendars(context, preferredCalendarId);
             if (candidates.isEmpty()) {
+                // Nothing to write into: create a local calendar owned by the app.
+                long created = createLocalCalendar(context);
+                if (created > 0) {
+                    candidates = new ArrayList<Long>();
+                    candidates.add(created);
+                }
+            }
+            if (candidates.isEmpty()) {
                 out.put("ok", false);
                 out.put("error", "no_writable_calendar");
-                out.put("message", "手机里没有可写入的日历账户，请先在系统日历里添加一个本地日历或登录账号");
+                out.put("message", "手机里没有可写入的日历，且创建本地日历被系统拒绝。请先在系统日历应用里添加一个本地日历，或在「手机日历」里手动选择账户日历");
                 return out;
             }
             String lastError = "";
             long lastCalendar = -1;
-            for (Long calendarId : candidates) {
+            JSONArray attempts = new JSONArray();
+            for (int i = 0; i < candidates.size() && i < 8; i += 1) {
+                Long calendarId = candidates.get(i);
                 try {
                     long eventId = insert(context, calendarId, title, description, location,
                             startMillis, endMillis, allDay, reminderMinutes);
@@ -204,6 +273,9 @@ final class DeviceCalendar {
                         out.put("calendarId", calendarId);
                         out.put("calendarName", calendarName(context, calendarId));
                         out.put("verified", eventExists(context, eventId));
+                        if (attempts.length() > 0) {
+                            out.put("retried", attempts);
+                        }
                         return out;
                     }
                     lastError = "系统日历拒绝插入（该日历可能只读）";
@@ -215,10 +287,17 @@ final class DeviceCalendar {
                     lastError = String.valueOf(exc.getMessage());
                     lastCalendar = calendarId;
                 }
+                JSONObject attempt = new JSONObject();
+                attempt.put("calendarId", calendarId);
+                attempt.put("calendarName", calendarName(context, calendarId));
+                attempt.put("error", lastError);
+                attempts.put(attempt);
             }
             out.put("ok", false);
             out.put("error", "insert_failed");
             out.put("calendarId", lastCalendar);
+            out.put("attempts", attempts);
+            out.put("tried", attempts.length());
             out.put("message", lastError.isEmpty() ? "写入手机日历失败" : lastError);
             return out;
         } catch (Exception exc) {

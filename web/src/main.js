@@ -395,16 +395,16 @@ function checkReminders() {
   const s = settings();
   if (!s.notify_enabled) return;
   const now = Date.now();
+  const LATE_WINDOW = 5 * 60000;
   for (const ev of state.data?.events || []) {
     const start = new Date(ev.start_at).getTime();
     if (Number.isNaN(start)) continue;
     const lead = (ev.reminder_minutes ?? s.notify_lead_minutes ?? 0) * 60000;
     const key = `${ev.id}:${ev.start_at}`;
-    // Window: from lead-time before the start until the start minute ends.
-    // Missing the exact minute (app asleep, ROM throttling) no longer eats the
-    // reminder — it fires as soon as the app next runs, before the event ends.
-    const end = start + 60000;
-    if (!notified.has(key) && now >= start - lead && now < end) {
+    // Window: from lead-time before the start until five minutes after it, so a
+    // throttled/dropped alarm still produces a (late) notification instead of
+    // silently disappearing.
+    if (!notified.has(key) && now >= start - lead && now < start + LATE_WINDOW) {
       notified.add(key);
       const body = `${ev.start_at.slice(11, 16)} 开始${ev.location ? ` · ${ev.location}` : ""}`;
       // Native first: the same channel/importance as scheduled reminders, so the

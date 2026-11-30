@@ -5,12 +5,15 @@ import { icon } from "../icons.js";
 import { escapeHtml, toast, today } from "../utils.js";
 import {
   createProvider,
+  clearNotifications,
   deleteProvider,
   deviceCalendars,
   deviceCalendarReady,
+  deviceCalendarDiagnostics,
   deviceCalendarTarget,
   deviceCalendarTargetName,
   deviceModelInfo,
+  markNotificationsRead,
   nativeAvailable,
   notifications,
   openSettingPage,
@@ -33,6 +36,7 @@ import {
   testProviderConfig,
   unreadCount,
   updateProvider,
+  writeTestEventToDevice,
 } from "../store.js";
 
 import { busyButton, confirmDialog, field, openSheet, readForm, switchRow } from "../ui.js";
@@ -376,6 +380,7 @@ function openDeviceCalendar() {
   const sys = systemSettingsStatus() || {};
   const info = deviceModelInfo() || {};
   const localCount = (state.data?.events || []).filter((e) => e.eventId != null).length;
+  const diag = ready ? deviceCalendarDiagnostics() : null;
 
   const statusRow = (title, ok, meta, action, label) => `
     <div class="row" style="border:0">
@@ -424,6 +429,20 @@ function openDeviceCalendar() {
              <button class="btn primary" data-sync>${icon("refresh", 14)} 立即同步</button>
              <button class="btn ghost" data-export>导出 .ics</button>
            </div>
+           <div class="btn-row" style="margin-top:8px">
+             <button class="btn ghost block" data-test-write>写入一条测试日程（验证同步）</button>
+           </div>
+           ${diag
+             ? `<div class="card" style="margin-top:12px;padding:10px 14px">
+                  <div class="tiny muted" style="line-height:1.7">
+                    诊断：系统日历 ${Number(diag.total || 0)} 个，其中可写 ${Number(diag.writable || 0)} 个<br/>
+                    读写权限：${diag.read ? "读 ✓" : "读 ✗"} ${diag.write ? "写 ✓" : "写 ✗"}<br/>
+                    ${Array.isArray(diag.calendars) && diag.calendars.length
+                      ? `日历列表：${diag.calendars.map((c) => `${escapeHtml(c.name)}${c.writable ? "" : "(只读)"}`).join("、")}`
+                      : "未读取到任何日历账户"}
+                  </div>
+                </div>`
+             : ""}
            <p class="tiny muted" style="margin-top:10px;line-height:1.7">「手机日历」和「我的日历」是两个独立日历：选「手机日历」的日程只写进手机系统日历，选「我的日历」的只留在应用里，互不影响。系统日历里已有的日程会显示在时间线上并标注「手机日历」。</p>`
         : `<button class="btn primary block" style="margin-top:12px" data-request>授权并读取</button>
            <p class="tiny muted" style="margin-top:10px;line-height:1.7">授权后可以读取手机日历里的日程，也可以把新建的日程写进手机日历。</p>`}
@@ -485,6 +504,28 @@ function openDeviceCalendar() {
         }
       });
       apiSheet.el.querySelector("[data-export]")?.addEventListener("click", () => openExportICS());
+      apiSheet.el.querySelector("[data-test-write]")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const original = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = `<span class="spin" style="border-color:#cdd7ea;border-top-color:var(--brand)"></span> 正在写入…`;
+        await new Promise((r) => setTimeout(r, 120));
+        try {
+          const res = writeTestEventToDevice();
+          btn.disabled = false;
+          btn.innerHTML = original;
+          if (res?.ok) {
+            toast(`写入成功：${res.calendarName || "手机日历"}（2 分钟后开始，可在系统日历查看）`, { type: "ok", duration: 4500 });
+          } else {
+            toast(res?.message || "写入失败，请查看下方诊断信息", { type: "err", duration: 5000 });
+          }
+          rerender();
+        } catch (err) {
+          btn.disabled = false;
+          btn.innerHTML = original;
+          toast(err.message || "写入失败", { type: "err" });
+        }
+      });
       apiSheet.el.querySelectorAll("[data-setting]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const ok = openSettingPage(btn.dataset.setting);
@@ -675,14 +716,37 @@ export function openNotifications() {
     title: "通知",
     key: "notifications",
     body: items.length
-      ? `<div class="card" style="padding:6px 14px">${items.map((n) => `<div class="row"><div class="grow"><div class="title" style="font-size:13.5px">${escapeHtml(n.title)}</div><div class="meta">${escapeHtml(n.detail || "")}</div></div><span class="pill">${escapeHtml(n.created_at?.slice(5, 16) || "")}</span></div>`).join("")}</div><button class="btn ghost" data-readall>全部标为已读</button>`
-      : `<div class="empty"><div class="ico">${icon("bell", 26)}</div><p><strong style="display:block;color:var(--ink-2);font-size:14px;margin-bottom:4px">暂无通知</strong><span class="tiny muted">日程提醒会在这里显示</span></p></div>`,
+      ? `<div class="card" style="padding:6px 14px">${items
+          .map(
+            (n) => `<div class="row">
+              <div class="grow">
+                <div class="title" style="font-size:13.5px">${escapeHtml(n.title)}</div>
+                <div class="meta" style="line-height:1.5">${escapeHtml(n.detail || "")}</div>
+              </div>
+              <span class="pill ${n.type === "error" ? "high" : n.type === "success" ? "ok" : ""}">${escapeHtml((n.created_at || "").slice(5, 16))}</span>
+            </div>`,
+          )
+          .join("")}</div>
+         <div class="btn-row" style="margin-top:10px">
+           <button class="btn ghost" data-readall>全部标为已读</button>
+           <button class="btn ghost" data-clear>清空</button>
+         </div>`
+      : `<div class="empty"><div class="ico">${icon("bell", 26)}</div><p><strong style="display:block;color:var(--ink-2);font-size:14px;margin-bottom:4px">暂无通知</strong><span class="tiny muted">日程提醒、手机日历写入失败都会记录在这里</span></p></div>`,
+    foot: `<button class="btn ghost" data-cancel>关闭</button>`,
     onMount(apiSheet) {
+      apiSheet.el.querySelector("[data-cancel]")?.addEventListener("click", () => apiSheet.close());
       apiSheet.el.querySelector("[data-readall]")?.addEventListener("click", () => {
-        state.data.notifications = state.data.notifications.map((n) => ({ ...n, read: true }));
+        markNotificationsRead();
         window.__rerender();
         apiSheet.close();
       });
+      apiSheet.el.querySelector("[data-clear]")?.addEventListener("click", () => {
+        clearNotifications();
+        window.__rerender();
+        apiSheet.close();
+      });
+      // Opening the list counts as reading it.
+      if (items.some((n) => !n.read)) markNotificationsRead();
     },
   });
 }

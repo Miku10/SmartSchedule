@@ -314,6 +314,62 @@ public class NativeBridge {
         }
     }
 
+    /**
+     * Everything needed to explain "同步系统日历失败": permission state, the
+     * calendars the provider exposes, and how many of them look writable.
+     */
+    @JavascriptInterface
+    public String diagnoseCalendar() {
+        JSONObject out = new JSONObject();
+        try {
+            out.put("read", context.checkSelfPermission(android.Manifest.permission.READ_CALENDAR)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED);
+            out.put("write", context.checkSelfPermission(android.Manifest.permission.WRITE_CALENDAR)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED);
+            JSONArray all = DeviceCalendar.calendars(context);
+            out.put("calendars", all);
+            int writable = 0;
+            for (int i = 0; i < all.length(); i += 1) {
+                JSONObject cal = all.optJSONObject(i);
+                if (cal != null && cal.optBoolean("writable")) {
+                    writable += 1;
+                }
+            }
+            out.put("total", all.length());
+            out.put("writable", writable);
+            out.put("preferred", preferredCalendarId());
+            out.put("provider", Build.MANUFACTURER + " " + Build.MODEL + " / Android " + Build.VERSION.SDK_INT);
+        } catch (Exception exc) {
+            try {
+                out.put("error", String.valueOf(exc.getMessage()));
+            } catch (Exception ignored) {
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Writes a short test event two minutes from now and reports exactly what
+     * happened, so the user can verify calendar sync without guessing.
+     */
+    @JavascriptInterface
+    public String writeTestEvent() {
+        try {
+            long start = System.currentTimeMillis() + 2 * 60 * 1000L;
+            JSONObject in = new JSONObject();
+            in.put("title", "智能日程助手 · 写入测试");
+            in.put("description", "这条日程由应用自动创建，用于验证系统日历写入是否正常，可以删除。");
+            in.put("start", start);
+            in.put("end", start + 5 * 60 * 1000L);
+            in.put("allDay", false);
+            in.put("reminderMinutes", 0);
+            in.put("calendarId", preferredCalendarId());
+            return writeCalendar(in.toString());
+        } catch (Exception exc) {
+            return failure("test_failed", String.valueOf(exc.getMessage()));
+        }
+    }
+
     @JavascriptInterface
     public boolean hasCalendarPermission() {
         return DeviceCalendar.hasPermission(context);

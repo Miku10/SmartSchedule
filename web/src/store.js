@@ -15,6 +15,8 @@ import {
   nativeStorePath,
   notifyNow,
   openNotificationChannel,
+  diagnoseCalendar,
+  writeTestCalendarEvent,
   openSystemSetting,
   preferredCalendarId,
   readDeviceCalendar,
@@ -431,9 +433,16 @@ export function createEvent(payload) {
         event.deviceCalendarId = mirrored.calendarId || 0;
         event.deviceCalendarName = mirrored.calendarName || "手机日历";
       } catch (err) {
-        // Keep the local event, but tell the user why the phone calendar is empty.
+        // Keep the local event, but record why the phone calendar is empty so it
+        // shows up in 我的 → 通知 and in the 手机日历 sheet.
         event.warning = `已保存到「我的日历」，但没写入手机系统日历：${err.message}`;
         state.deviceCalendarError = event.warning;
+        addNotification({
+          title: "日程没写入手机日历",
+          detail: `${event.title}：${err.message}`,
+          type: "error",
+          key: `cal-fail:${event.id}`,
+        });
       }
     }
   }
@@ -930,6 +939,37 @@ export function sendTestReminder() {
   return testReminder();
 }
 
+/** Calendar provider diagnostics for the 手机日历 sheet. */
+export function deviceCalendarDiagnostics() {
+  return diagnoseCalendar();
+}
+
+/** Writes a 5-minute test event so the user can verify system-calendar sync. */
+export function writeTestEventToDevice() {
+  const result = writeTestCalendarEvent();
+  if (result && result.ok) {
+    refreshDeviceCalendar({ silent: true });
+    addNotification({
+      title: "已写入手机系统日历",
+      detail: `测试日程已写入「${result.calendarName || "手机日历"}」，请打开系统日历确认`,
+      type: "success",
+    });
+  } else if (result) {
+    const detail = describeCalendarFailure(result);
+    state.deviceCalendarError = detail;
+    addNotification({ title: "写入手机日历失败", detail, type: "error" });
+  }
+  return result;
+}
+
+/** Turns a native failure payload into one readable sentence. */
+export function describeCalendarFailure(result) {
+  if (!result) return "手机日历没有返回结果";
+  const base = result.message || "写入手机日历失败";
+  const tried = Array.isArray(result.attempts) ? result.attempts.length : Number(result.tried || 0);
+  return tried > 1 ? `${base}（已尝试 ${tried} 个日历）` : base;
+}
+
 export function rearmAllReminders() {
   return rearmReminders();
 }
@@ -940,12 +980,56 @@ export function openNotificationChannelPage() {
 }
 
 /**
+ * Records an item in the in-app notification centre (「我的 → 通知」).
+ * Until now nothing ever wrote here, so the list was always empty.
+ */
+export function addNotification({ title, detail = "", type = "info", key = "" }) {
+  if (!state.data) return null;
+  const list = state.data.notifications || [];
+  // Same event + same minute should not pile up when the app is reopened.
+  if (key && list.some((n) => n.key === key)) return null;
+  const item = {
+    id: uid("ntf"),
+    key: key || undefined,
+    title: String(title || "提醒"),
+    detail: String(detail || ""),
+    type,
+    read: false,
+    created_at: ymdhm(new Date()),
+  };
+  state.data.notifications = [item, ...list].slice(0, 120);
+  saveLocal();
+  emit("notifications");
+  return item;
+}
+
+export function markNotificationsRead() {
+  if (!state.data) return;
+  state.data.notifications = (state.data.notifications || []).map((n) => ({ ...n, read: true }));
+  saveLocal();
+  emit("notifications");
+}
+
+export function clearNotifications() {
+  if (!state.data) return;
+  state.data.notifications = [];
+  saveLocal();
+  emit("notifications");
+}
+
+/**
  * Shows a notification in the system tray. Inside the app we go through the
  * native NotificationManager (same channel as scheduled reminders) instead of
  * the Web Notifications API, so behaviour is identical whether the app is open
- * or closed.
+ * or closed. Every push is also recorded in the in-app通知 center.
  */
-export function pushSystemNotification(title, body, id) {
+export function pushSystemNotification(title, body, id, options = {}) {
+  addNotification({
+    title: title || "日程提醒",
+    detail: body || "",
+    type: options.type || "reminder",
+    key: options.key || `notif:${id}:${new Date().toISOString().slice(0, 16)}`,
+  });
   if (isNative() && notifyNow(title, body, id)) return true;
   try {
     if (typeof Notification !== "undefined" && Notification.permission === "granted") {

@@ -282,6 +282,26 @@ export function openNotificationChannel() {
   }
 }
 
+/** Calendar provider diagnostics: permission, calendars, writable count. */
+export function diagnoseCalendar() {
+  if (!isNative() || typeof native.diagnoseCalendar !== "function") return null;
+  try {
+    return JSON.parse(native.diagnoseCalendar() || "null");
+  } catch {
+    return null;
+  }
+}
+
+/** Writes a short test event two minutes from now; returns the native result. */
+export function writeTestCalendarEvent() {
+  if (!isNative() || typeof native.writeTestEvent !== "function") return null;
+  try {
+    return JSON.parse(native.writeTestEvent() || "null");
+  } catch (err) {
+    return { ok: false, error: "exception", message: String(err.message || err) };
+  }
+}
+
 /* --------------------------- durable data store --------------------------- */
 
 /**
