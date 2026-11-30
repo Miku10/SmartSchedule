@@ -12,8 +12,12 @@ import {
 import {
   deviceCalendarReady,
   loadState,
+  openSettingPage,
   openTasks,
+  pushSystemNotification,
   refreshDeviceCalendar,
+  reminderHealth,
+  rescheduleAllReminders,
   settings,
   state,
   subscribe,
@@ -250,9 +254,96 @@ function openSearch() {
   });
 }
 
+/**
+ * Keeps the bottom tab bar out of the way when the soft keyboard opens.
+ *
+ * <p>Android resizes the whole WebView (adjustResize), so a `position: absolute`
+ * tab bar would otherwise be lifted to sit right above the keyboard — it looks
+ * like the navigation jumped into the middle of the screen. We tag <body> with
+ * `kb-open` instead and let CSS slide it away; the focused field is scrolled
+ * into view so nothing is hidden behind the keyboard.
+ */
+function watchKeyboard() {
+  const vv = window.visualViewport;
+  const baseHeight = Math.max(window.innerHeight, vv ? vv.height : 0);
+  let focusedField = false;
+  const apply = (open) => {
+    document.body.classList.toggle("kb-open", open);
+  };
+  const detect = () => {
+    const height = vv ? vv.height : window.innerHeight;
+    const shrunk = height < baseHeight - 140;
+    apply(shrunk);
+    if (shrunk && focusedField) {
+      const el = document.activeElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) {
+        setTimeout(() => {
+          try {
+            el.scrollIntoView({ block: "center", behavior: "smooth" });
+          } catch {
+            /* ignore */
+          }
+        }, 120);
+      }
+    }
+  };
+  document.addEventListener("focusin", (e) => {
+    const tag = e.target && e.target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || (e.target && e.target.isContentEditable)) {
+      focusedField = true;
+      setTimeout(detect, 250);
+    }
+  });
+  document.addEventListener("focusout", () => {
+    focusedField = false;
+    setTimeout(detect, 120);
+  });
+  if (vv) {
+    vv.addEventListener("resize", detect);
+    vv.addEventListener("scroll", detect);
+  }
+  window.addEventListener("resize", detect);
+  detect();
+}
+
+/**
+ * Global tap guard: buttons that create/save things must not fire twice when a
+ * finger bounces. The first tap wins, repeats inside the window are swallowed.
+ */
+function guardRapidTaps() {
+  const last = new WeakMap();
+  const WINDOW_MS = 450;
+  document.addEventListener(
+    "click",
+    (e) => {
+      const el = e.target && e.target.closest
+        ? e.target.closest("button, [data-act], [data-op], [data-confirm], [data-tab], [data-fab], [role='button']")
+        : null;
+      if (!el) return;
+      // Tabs and the timeline blocks stay responsive; only destructive /
+      // submitting controls are rate-limited.
+      const isSubmit = el.matches(
+        "button, [data-act], [data-op], [data-confirm], [data-generate], [data-save], [data-sync], [data-native], [data-fab]",
+      );
+      if (!isSubmit) return;
+      const now = Date.now();
+      const prev = last.get(el) || 0;
+      if (now - prev < WINDOW_MS) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      last.set(el, now);
+    },
+    true,
+  );
+}
+
 async function boot() {
   shell();
   document.querySelector("[data-scroll]").innerHTML = skeleton();
+  guardRapidTaps();
+  watchKeyboard();
   subscribe(() => {
     if (state.ready) render();
     else updateChrome();
@@ -264,6 +355,21 @@ async function boot() {
   if (deviceCalendarReady()) {
     refreshDeviceCalendar({ silent: true });
     if (state.ready) render();
+  }
+  // Reminders are alarms: Android drops them on reboot/update/force-stop, so
+  // register them again every time the app starts.
+  rescheduleAllReminders();
+  // Silence is the worst failure mode for a reminder app: say it out loud.
+  const health = reminderHealth();
+  if (health && health.notifications === false) {
+    setTimeout(() => {
+      toast("通知权限被关闭了，日程提醒不会弹出", {
+        type: "err",
+        duration: 6000,
+        action: "去开启",
+        onAction: () => openSettingPage("notifications"),
+      });
+    }, 1200);
   }
   // Refresh device calendar quietly when the app regains focus.
   document.addEventListener("visibilitychange", () => {
@@ -277,30 +383,54 @@ async function boot() {
   window.__onCalendarPermission = (granted) => {
     if (granted) refreshDeviceCalendar({ silent: false });
   };
-  // Local reminder scheduling (device notifications, best-effort).
-  setInterval(checkReminders, 60000);
+  // Local reminder scheduling (device notifications, best-effort) plus an
+  // in-app safety net: if an alarm was dropped by the ROM, this still fires
+  // while the app is open.
+  setInterval(checkReminders, 20000);
   checkReminders();
 }
 
 let notified = new Set();
 function checkReminders() {
   const s = settings();
-  if (!s.notify_enabled || typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  if (!s.notify_enabled) return;
   const now = Date.now();
   for (const ev of state.data?.events || []) {
     const start = new Date(ev.start_at).getTime();
     if (Number.isNaN(start)) continue;
-    const lead = (ev.reminder_minutes ?? s.notify_lead_minutes ?? 10) * 60000;
+    const lead = (ev.reminder_minutes ?? s.notify_lead_minutes ?? 0) * 60000;
     const key = `${ev.id}:${ev.start_at}`;
-    if (!notified.has(key) && now >= start - lead && now < start && now - start < 60000) {
+    // Window: from lead-time before the start until the start minute ends.
+    // Missing the exact minute (app asleep, ROM throttling) no longer eats the
+    // reminder — it fires as soon as the app next runs, before the event ends.
+    const end = start + 60000;
+    if (!notified.has(key) && now >= start - lead && now < end) {
       notified.add(key);
-      try {
-        new Notification(ev.title, { body: `${ev.start_at.slice(11, 16)} 开始${ev.location ? ` · ${ev.location}` : ""}`, tag: key });
-      } catch {
-        /* ignore */
-      }
+      const body = `${ev.start_at.slice(11, 16)} 开始${ev.location ? ` · ${ev.location}` : ""}`;
+      // Native first: the same channel/importance as scheduled reminders, so the
+      // notification appears in the system tray even with the app in foreground.
+      pushSystemNotification(ev.title, body, hashString(key));
     }
   }
+  for (const task of state.data?.tasks || []) {
+    if (task.status === "done" || !task.due_at) continue;
+    const due = new Date(task.due_at).getTime();
+    if (Number.isNaN(due)) continue;
+    const key = `task:${task.id}:${task.due_at}`;
+    if (!notified.has(key) && now >= due && now - due < 3600000) {
+      notified.add(key);
+      pushSystemNotification(task.title, "待办已到期", hashString(key));
+    }
+  }
+}
+
+function hashString(value) {
+  let h = 0;
+  const text = String(value || "");
+  for (let i = 0; i < text.length; i += 1) {
+    h = (h * 31 + text.charCodeAt(i)) % 2147483647;
+  }
+  return h;
 }
 
 window.addEventListener("DOMContentLoaded", boot);

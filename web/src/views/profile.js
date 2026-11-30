@@ -6,17 +6,30 @@ import { escapeHtml, toast, today } from "../utils.js";
 import {
   createProvider,
   deleteProvider,
+  deviceCalendars,
   deviceCalendarReady,
+  deviceCalendarTarget,
+  deviceCalendarTargetName,
+  deviceModelInfo,
   nativeAvailable,
   notifications,
+  openSettingPage,
+  openNotificationChannelPage,
   providers,
+  rearmAllReminders,
   refreshDeviceCalendar,
+  reminderHealth,
   requestDeviceCalendar,
+  rescheduleAllReminders,
   resetAll as resetLocal,
   saveLocal,
   saveSettings,
+  sendTestReminder,
+  setDeviceCalendarTarget,
   settings,
   state,
+  syncDeviceCalendar,
+  systemSettingsStatus,
   testProviderConfig,
   unreadCount,
   updateProvider,
@@ -355,33 +368,81 @@ function openDeviceCalendar() {
     toast("此功能仅在手机 App 中可用");
     return;
   }
-  refreshDeviceCalendar({ silent: false });
+  refreshDeviceCalendar({ silent: true });
+  const ready = deviceCalendarReady();
+  const writable = deviceCalendars().filter((c) => c.writable);
+  const target = deviceCalendarTarget();
+  const targetName = deviceCalendarTargetName();
+  const sys = systemSettingsStatus() || {};
+  const info = deviceModelInfo() || {};
   const localCount = (state.data?.events || []).filter((e) => e.eventId != null).length;
+
+  const statusRow = (title, ok, meta, action, label) => `
+    <div class="row" style="border:0">
+      <div class="grow"><div class="title">${escapeHtml(title)}</div><div class="meta">${escapeHtml(meta)}</div></div>
+      <span class="pill ${ok ? "ok" : ""}">${ok ? "已开启" : "未开启"}</span>
+      ${ok ? "" : `<button class="btn sm ghost" data-setting="${action}">${escapeHtml(label)}</button>`}
+    </div>`;
+
   openSheet({
-    title: "手机系统日历",
+    title: "手机日历",
     body: `
       <div class="card">
         <div class="row" style="border:0">
           <span class="avatar" style="background:#0f766e;width:34px;height:34px;font-size:13px">${icon("calendar", 17)}</span>
           <div class="grow">
             <div class="title">手机系统日历</div>
-            <div class="meta">${deviceCalendarReady() ? `已授权 · 读到 ${state.deviceEvents?.length || 0} 个日程 · 已写入 ${localCount} 个` : "需要日历读写权限"}</div>
+            <div class="meta">${ready
+              ? `已授权 · 读到 ${state.deviceEvents?.length || 0} 个日程 · 已写入 ${localCount} 个`
+              : "还没有日历权限，无法读写手机日历"}</div>
           </div>
-          <span class="pill ${deviceCalendarReady() ? "ok" : ""}">${deviceCalendarReady() ? "已连接" : "未授权"}</span>
+          <span class="pill ${ready ? "ok" : ""}">${ready ? "已连接" : "未授权"}</span>
         </div>
-        ${deviceCalendarReady() && state.deviceSyncAt ? `<div class="tiny muted" style="padding:0 4px 8px">上次同步 ${escapeHtml(state.deviceSyncAt)}</div>` : ""}
+        ${ready && state.deviceSyncAt ? `<div class="tiny muted" style="padding:0 4px 8px">上次同步 ${escapeHtml(state.deviceSyncAt)}</div>` : ""}
         ${state.deviceCalendarError ? `<div class="notice danger" style="margin:10px 0">${icon("warning", 15)}<span>${escapeHtml(state.deviceCalendarError)}</span></div>` : ""}
       </div>
-      ${deviceCalendarReady()
-        ? `<div class="btn-row" style="margin-top:12px">
-             <button class="btn ghost" data-refresh>${icon("refresh", 14)} 立即同步</button>
+
+      ${ready
+        ? `<div class="section" style="margin-top:14px">
+             <div class="section-head"><h2>写入哪个手机日历</h2></div>
+             <div class="card" style="padding:6px 14px">
+               <div class="row" style="border:0">
+                 <div class="grow"><div class="title">${escapeHtml(targetName)}</div>
+                 <div class="meta">新建「手机日历」日程时写入这里</div></div>
+               </div>
+               ${writable.length > 1
+                 ? `<div class="field" style="padding:0 0 10px">
+                      <select class="input" data-cal-target>
+                        <option value="0" ${target ? "" : "selected"}>自动选择（推荐）</option>
+                        ${writable.map((c) => `<option value="${c.id}" ${Number(c.id) === Number(target) ? "selected" : ""}>${escapeHtml(c.name)}${c.account ? ` · ${escapeHtml(c.account)}` : ""}</option>`).join("")}
+                      </select>
+                    </div>`
+                 : ""}
+             </div>
+           </div>
+           <div class="btn-row" style="margin-top:12px">
+             <button class="btn primary" data-sync>${icon("refresh", 14)} 立即同步</button>
              <button class="btn ghost" data-export>导出 .ics</button>
            </div>
-           <p class="tiny muted" style="margin-top:10px;line-height:1.6">「手机日历」和「我的日历」是两个独立日历：新建/修改/删除日程时会同步到手机系统日历，系统日历里的日程也会显示在时间线上，并标注「手机日历」。</p>`
-        : `<button class="btn primary block" style="margin-top:12px" data-request>授权并读取</button>`}
+           <p class="tiny muted" style="margin-top:10px;line-height:1.7">「手机日历」和「我的日历」是两个独立日历：选「手机日历」的日程只写进手机系统日历，选「我的日历」的只留在应用里，互不影响。系统日历里已有的日程会显示在时间线上并标注「手机日历」。</p>`
+        : `<button class="btn primary block" style="margin-top:12px" data-request>授权并读取</button>
+           <p class="tiny muted" style="margin-top:10px;line-height:1.7">授权后可以读取手机日历里的日程，也可以把新建的日程写进手机日历。</p>`}
+
+      <div class="section" style="margin-top:18px">
+        <div class="section-head">
+          <h2>系统权限（小米 / OPPO / vivo / 华为）</h2>
+        </div>
+        <div class="card" style="padding:6px 14px">
+          ${statusRow("通知权限", sys.notifications !== false, "关掉就收不到日程提醒", "notifications", "去开启")}
+          ${statusRow("精确闹钟", sys.exactAlarm !== false, "关闭后提醒可能延迟几分钟", "exactAlarm", "去开启")}
+          ${statusRow("后台运行 / 电池优化", sys.batteryUnrestricted !== false, "MIUI、ColorOS、Funtouch 常会杀掉后台提醒", "battery", "去设置")}
+          ${statusRow("安装未知应用", sys.installPackages !== false, "用于安装从 GitHub 下载的新版本", "install", "去开启")}
+        </div>
+        ${info.maker ? `<p class="tiny muted" style="margin-top:8px;line-height:1.6">当前设备：${escapeHtml(info.maker)} ${escapeHtml(info.model || "")} · Android ${escapeHtml(String(info.sdk || ""))}</p>` : ""}
+      </div>
     `,
     onMount(apiSheet) {
-      const render = () => {
+      const rerender = () => {
         apiSheet.close();
         openDeviceCalendar();
       };
@@ -390,14 +451,46 @@ function openDeviceCalendar() {
         // closes the shell pushes __onCalendarPermission, which refreshes
         // the device events and re-renders.
         const granted = requestDeviceCalendar();
-        if (granted) render();
-        else toast("请在系统弹窗中允许日历权限");
+        if (granted) rerender();
+        else toast("请在系统弹窗中点击「允许」，然后回到这里");
       });
-      apiSheet.el.querySelector("[data-refresh]")?.addEventListener("click", () => {
-        refreshDeviceCalendar({ silent: false });
-        render();
+      apiSheet.el.querySelector("[data-cal-target]")?.addEventListener("change", (e) => {
+        setDeviceCalendarTarget(Number(e.currentTarget.value) || 0);
+        toast(Number(e.currentTarget.value) ? `写入日历已切换为 ${deviceCalendarTargetName()}` : "已改为自动选择日历", { type: "ok" });
+        rerender();
+      });
+      apiSheet.el.querySelector("[data-sync]")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const original = btn.innerHTML;
+        // Immediate visual feedback: the provider read is synchronous, so paint
+        // the busy state first and let the toast carry the result.
+        btn.disabled = true;
+        btn.innerHTML = `<span class="spin" style="border-color:#cdd7ea;border-top-color:var(--brand)"></span> 同步中…`;
+        await new Promise((r) => setTimeout(r, 120));
+        try {
+          const res = await syncDeviceCalendar();
+          btn.disabled = false;
+          btn.innerHTML = original;
+          if (res.ok) {
+            toast(`同步完成：手机日历里有 ${res.count} 个日程`, { type: "ok", duration: 3000 });
+            rerender();
+          } else {
+            toast(res.error || "同步失败", { type: "err", duration: 4000 });
+            rerender();
+          }
+        } catch (err) {
+          btn.disabled = false;
+          btn.innerHTML = original;
+          toast(err.message || "同步失败", { type: "err" });
+        }
       });
       apiSheet.el.querySelector("[data-export]")?.addEventListener("click", () => openExportICS());
+      apiSheet.el.querySelectorAll("[data-setting]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const ok = openSettingPage(btn.dataset.setting);
+          if (!ok) toast("请到系统设置里手动开启", { type: "err" });
+        });
+      });
     },
   });
 }
@@ -442,12 +535,43 @@ function openRegion() {
 
 function openNotificationsSettings() {
   const s = settings();
+  const health = reminderHealth() || {};
+  const inApp = nativeAvailable();
   openSheet({
     title: "通知与提醒",
     body: `
       ${switchRow({ id: "notify_enabled", title: "开启通知提醒", meta: "日程开始前通过系统通知提醒", on: s.notify_enabled })}
-      ${field({ label: "默认提前分钟", name: "notify_lead_minutes", value: s.notify_lead_minutes, type: "number" })}
+      ${field({ label: "默认提前分钟（0 = 准时提醒）", name: "notify_lead_minutes", value: s.notify_lead_minutes ?? 0, type: "number" })}
       ${switchRow({ id: "quiet_hours", title: "专注时段不提醒", meta: "设置时间内静默（09:00-12:00）", on: s.quiet_hours })}
+      ${inApp
+        ? `<div class="section" style="margin-top:14px">
+             <div class="section-head"><h2>提醒自检</h2></div>
+             <div class="card" style="padding:6px 14px">
+               <div class="row" style="border:0">
+                 <div class="grow"><div class="title">通知权限</div><div class="meta">关掉就收不到任何提醒</div></div>
+                 <span class="pill ${health.notifications !== false ? "ok" : ""}">${health.notifications !== false ? "已开启" : "未开启"}</span>
+               </div>
+               <div class="row" style="border:0">
+                 <div class="grow"><div class="title">精确闹钟</div><div class="meta">关闭后提醒可能晚几分钟</div></div>
+                 <span class="pill ${health.exactAlarm !== false ? "ok" : ""}">${health.exactAlarm !== false ? "已开启" : "未开启"}</span>
+               </div>
+               <div class="row" style="border:0">
+                 <div class="grow"><div class="title">通知渠道</div><div class="meta">「日程提醒」通知分类，影响是否横幅弹出</div></div>
+                 <span class="pill ${Number(health.channelImportance || 0) >= 3 ? "ok" : ""}">${Number(health.channelImportance || 0) >= 3 ? "高优先级" : "可能静音"}</span>
+                 <button class="btn sm ghost" data-channel>去设置</button>
+               </div>
+               <div class="row" style="border:0">
+                 <div class="grow"><div class="title">已登记的提醒</div><div class="meta">将在到点时弹出系统通知</div></div>
+                 <span class="pill info">${Number(health.pending || 0)} 条</span>
+               </div>
+             </div>
+             <div class="btn-row" style="margin-top:10px">
+               <button class="btn ghost" data-test>发送测试提醒</button>
+               <button class="btn ghost" data-rearm>重新登记</button>
+             </div>
+             <p class="tiny muted" style="margin-top:8px;line-height:1.6">测试提醒会在 5 秒后弹出通知。如果通知没出现，请到「手机日历 → 系统权限」里把通知和后台运行都打开（小米 / OPPO / vivo 默认会限制后台）。</p>
+           </div>`
+        : ""}
     `,
     foot: `<button class="btn ghost" data-cancel>取消</button><button class="btn primary" data-save>保存</button>`,
     onMount(apiSheet) {
@@ -455,12 +579,34 @@ function openNotificationsSettings() {
       sw?.addEventListener("click", (e) => e.currentTarget.classList.toggle("on"));
       const sw2 = apiSheet.el.querySelector('[data-switch="quiet_hours"]');
       sw2?.addEventListener("click", (e) => e.currentTarget.classList.toggle("on"));
+      apiSheet.el.querySelector("[data-test]")?.addEventListener("click", () => {
+        const res = sendTestReminder();
+        if (!res) {
+          toast("当前环境无法发送系统通知", { type: "err" });
+          return;
+        }
+        if (!res.notifications) {
+          toast("通知权限被关闭了，请先到系统设置里允许通知", { type: "err", duration: 4500 });
+          return;
+        }
+        toast(res.exact === false ? "已安排测试提醒（精确闹钟未开启，可能延迟）" : "5 秒后会弹出一条测试提醒", { type: "ok", duration: 3500 });
+      });
+      apiSheet.el.querySelector("[data-channel]")?.addEventListener("click", () => {
+        const ok = openNotificationChannelPage();
+        if (!ok) toast("请到系统设置 → 通知 → 智能日程助手 中调整", { type: "err" });
+      });
+      apiSheet.el.querySelector("[data-rearm]")?.addEventListener("click", () => {
+        const res = rearmAllReminders();
+        const scheduled = rescheduleAllReminders();
+        toast(`已重新登记 ${Math.max(Number(res?.armed || 0), scheduled.count)} 条提醒`, { type: "ok" });
+      });
       apiSheet.el.querySelector("[data-cancel]").addEventListener("click", () => apiSheet.close());
       apiSheet.el.querySelector("[data-save]").addEventListener("click", () => {
         const form = readForm(apiSheet.el);
         const enabled = sw?.classList.contains("on");
         const quiet = sw2?.classList.contains("on");
         saveSettings({ ...form, notify_enabled: !!enabled, quiet_hours: !!quiet });
+        rescheduleAllReminders();
         apiSheet.close();
         window.__rerender();
         toast("已保存", { type: "ok" });
@@ -688,6 +834,7 @@ function openUpdateSheet() {
     const latest = info.version_name || "";
     const notes = info.notes || "";
     const newer = !inApp || versionCodeOf(latest) > versionCodeOf(shellVersion);
+    const sys = inApp ? systemSettingsStatus() || {} : {};
     sheet.body.innerHTML = `
       <div class="card">
         <div class="row" style="border:0">
@@ -699,10 +846,16 @@ function openUpdateSheet() {
       </div>
       ${inApp
         ? `<button class="btn primary block" style="margin-top:12px" data-native>${newer ? "下载并安装更新" : "重新检查"}</button>
-           <p class="tiny muted" style="margin-top:10px;line-height:1.6">更新包来自 GitHub Releases，下载完成后会调用系统安装器，请允许「安装未知应用」。</p>`
+           ${sys.installPackages === false
+             ? `<button class="btn ghost block" style="margin-top:8px" data-install>开启「安装未知应用」权限</button>`
+             : ""}
+           <p class="tiny muted" style="margin-top:10px;line-height:1.6">更新包来自 GitHub Releases，下载完成后会调用系统安装器。小米 / OPPO / vivo 需要在系统设置里允许本应用安装应用。</p>`
         : `<div class="notice info" style="margin-top:12px">${icon("info", 15)}<span>网页版始终使用最新版本，无需手动更新。安装 Android 应用后可在此检查更新。</span></div>
            <a class="btn ghost block" style="margin-top:10px;text-align:center" href="https://github.com/Miku10/SmartSchedule/releases" target="_blank" rel="noopener">在 GitHub 查看发布</a>`}
     `;
+    sheet.el.querySelector("[data-install]")?.addEventListener("click", () => {
+      openSettingPage("install");
+    });
     sheet.el.querySelector("[data-native]")?.addEventListener("click", () => {
       requestNativeUpdate();
       sheet.close();

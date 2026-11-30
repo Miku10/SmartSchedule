@@ -78,6 +78,12 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        // 小米 / OPPO / vivo 的“深色模式”会强制反转网页配色，把界面变成一片黑。
+        if (Build.VERSION.SDK_INT >= 33) {
+            s.setAlgorithmicDarkeningAllowed(false);
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            s.setForceDark(WebSettings.FORCE_DARK_OFF);
+        }
         s.setUserAgentString(s.getUserAgentString() + " SmartScheduleApp/" + App.get().versionName());
 
         web.setWebViewClient(new WebViewClient() {
@@ -212,6 +218,91 @@ public class MainActivity extends Activity {
             return;
         }
         requestPermissions(new String[]{Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR}, REQ_CALENDAR);
+    }
+
+    /**
+     * Opens the system screen a Chinese OEM hides behind its own settings app.
+     * Each vendor renames these pages, so try the dedicated intents first and
+     * always fall back to the app details page.
+     */
+    void openSystemSetting(String which) {
+        String pkg = getPackageName();
+        try {
+            if ("exactAlarm".equals(which) && Build.VERSION.SDK_INT >= 31) {
+                Intent intent = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                        Uri.parse("package:" + pkg));
+                startActivity(intent);
+                return;
+            }
+            if ("battery".equals(which)) {
+                // MIUI / ColorOS / FuntouchOS each ship their own power manager.
+                String[][] vendorIntents = {
+                        {"miui.intent.action.OP_AUTO_START", "com.miui.securitycenter"},
+                        {"miui.intent.action.APP_PERM_EDITOR", "com.miui.securitycenter"},
+                        {"com.coloros.safecenter.permission.startup.StartupAppListActivity", "com.coloros.safecenter"},
+                        {"com.oppo.safe.permission.startup.StartupAppListActivity", "com.oppo.safe"},
+                        {"com.vivo.permissionmanager.activity.BgStartUpManagerActivity", "com.vivo.permissionmanager"},
+                        {"com.iqoo.secure.ui.phoneoptimize.BgStartUpManager", "com.iqoo.secure"},
+                        {"com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity", "com.huawei.systemmanager"},
+                };
+                for (String[] entry : vendorIntents) {
+                    try {
+                        Intent intent = new Intent(entry[0]);
+                        intent.setClassName(entry[1], entry[0]);
+                        intent.putExtra("package_name", pkg);
+                        intent.putExtra("pkg_name", pkg);
+                        startActivity(intent);
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= 23) {
+                    Intent intent = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:" + pkg));
+                    try {
+                        startActivity(intent);
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                }
+                startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                return;
+            }
+            if ("install".equals(which) && Build.VERSION.SDK_INT >= 26) {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + pkg)));
+                return;
+            }
+            if ("notifications".equals(which) && Build.VERSION.SDK_INT >= 26) {
+                Intent intent = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, pkg);
+                startActivity(intent);
+                return;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception exc) {
+            toast("无法打开系统设置");
+        }
+    }
+
+    /** Opens this app's notification channel so the user can raise its importance. */
+    void openNotificationChannel() {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                Intent intent = new Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS);
+                intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                intent.putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, ReminderReceiver.CHANNEL_ID);
+                startActivity(intent);
+                return;
+            }
+        } catch (Exception ignored) {
+        }
+        openSystemSetting("notifications");
     }
 
     // ------------------------------------------------------------- updates

@@ -309,7 +309,11 @@ ul { margin: 0; padding: 0; list-style: none; }
   backdrop-filter: saturate(1.6) blur(16px);
   border-top: 1px solid var(--line);
   display: flex; align-items: stretch; z-index: 40;
+  transition: transform 0.18s ease, opacity 0.18s ease;
 }
+/* 输入法弹出时把底部导航收起来，否则它会被键盘顶到屏幕中间 */
+body.kb-open .tabbar { transform: translateY(110%); opacity: 0; pointer-events: none; }
+body.kb-open .fab { transform: translateY(120%) scale(0.9); opacity: 0; pointer-events: none; }
 .tab {
   flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
   color: #5b6980; font-size: 11px; font-weight: 600; padding-top: 6px;

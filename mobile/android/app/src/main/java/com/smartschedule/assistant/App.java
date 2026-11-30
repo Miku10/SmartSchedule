@@ -24,6 +24,18 @@ public class App extends Application {
     public void onCreate() {
         super.onCreate();
         instance = this;
+        // Create the reminder channel up front and re-arm anything Android
+        // dropped (force-stop, ROM cleanup, reboot) so reminders keep working.
+        ReminderReceiver.ensureChannel(this);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ReminderReceiver.rearmAll(App.this);
+                } catch (Exception ignored) {
+                }
+            }
+        }, "rearm-reminders").start();
     }
 
     public static App get() {

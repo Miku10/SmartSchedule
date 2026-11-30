@@ -9,18 +9,29 @@
 import { uid, ymdhm, parseDate } from "./utils.js";
 import {
   deviceCalendars as nativeDeviceCalendars,
+  deviceInfo,
   hasCalendarPermission,
   isNative,
   nativeStorePath,
+  notifyNow,
+  openNotificationChannel,
+  openSystemSetting,
+  preferredCalendarId,
   readDeviceCalendar,
   readNativeStore,
+  setPreferredCalendarId,
+  systemStatus,
   writeNativeStore,
-  writeDeviceCalendar,
-  updateDeviceCalendar,
-  deleteDeviceCalendar,
+  writeDeviceCalendarDetailed,
+  updateDeviceCalendarDetailed,
+  deleteDeviceCalendarDetailed,
   scheduleNativeReminder,
   cancelNativeReminder,
   requestCalendarPermission,
+  reminderStatus,
+  rearmReminders,
+  scheduleNativeReminderEx,
+  testReminder,
 } from "./native.js";
 import { buildPlan } from "./planner.js";
 import { requestPlanFromProvider, testProvider } from "./aiClient.js";
@@ -116,7 +127,7 @@ function defaultState() {
     server_time: new Date().toISOString(),
     today: today(),
     user: { id: "local", name: "我", email: "", initial: "我" },
-    settings: {},
+    settings: { notify_enabled: true, notify_lead_minutes: 0 },
     workspaces: [{ id: "ws_personal", name: "个人", type: "personal", color: "#2b52cc" }],
     calendars: [
       { id: "cal_personal", workspace_id: "ws_personal", name: "我的日历", color: "#2b52cc", source: "app", readonly: 0, visible: 1 },
@@ -194,7 +205,11 @@ export function tasksDueOn(dayKey) {
 }
 
 export function settings() {
-  return state.data?.settings || {};
+  const s = state.data?.settings || {};
+  // Reminder lead is never null: "on time" is 0 minutes.
+  const rawLead = s.notify_lead_minutes;
+  const lead = rawLead == null || rawLead === "" ? 0 : Math.max(0, Number(rawLead) || 0);
+  return { notify_enabled: true, ...s, notify_lead_minutes: lead };
 }
 
 export function providers() {
@@ -327,13 +342,20 @@ function fmtDate(d) {
 /* ------------------------------ mutations ------------------------------ */
 
 export function saveSettings(patch) {
-  state.data.settings = { ...state.data.settings, ...patch };
+  const next = { ...state.data.settings, ...patch };
+  if (next.notify_lead_minutes == null || next.notify_lead_minutes === "") {
+    next.notify_lead_minutes = 0;
+  } else {
+    next.notify_lead_minutes = Math.max(0, Number(next.notify_lead_minutes) || 0);
+  }
+  state.data.settings = next;
   saveLocal();
   emit("settings");
   return state.data.settings;
 }
 
 export function createEvent(payload) {
+  const targetDevice = payload.calendar_id === "cal_device" && deviceCalendarReady();
   const event = {
     id: uid("ev"),
     workspace_id: payload.workspace_id || "ws_personal",
@@ -359,30 +381,65 @@ export function createEvent(payload) {
     created_at: ymdhm(new Date()),
     updated_at: ymdhm(new Date()),
   };
+
+  // "手机日历" is the phone's own calendar: the event lives there and in the
+  // phone only. Nothing is mirrored into the app store, so the two calendars
+  // stay genuinely independent (and there is nothing to go stale).
+  if (targetDevice) {
+    const start = parseDate(event.start_at);
+    const end = parseDate(event.end_at);
+    if (!start || !end) throw new Error("时间格式不正确");
+    const result = writeDeviceCalendarDetailed({
+      title: event.title,
+      description: event.description,
+      location: event.location,
+      start,
+      end,
+      allDay: event.all_day,
+      reminderMinutes: Number(event.reminder_minutes) < 0 ? -1 : event.reminder_minutes,
+      calendarId: deviceCalendarTarget(),
+    });
+    event.eventId = result.eventId;
+    event.deviceCalendarName = result.calendarName || "手机日历";
+    event.deviceCalendarId = result.calendarId || 0;
+    refreshDeviceCalendar({ silent: true });
+    scheduleReminder(event);
+    emit("events");
+    return event;
+  }
+
   state.data.events.push(event);
   state.data.events.sort((a, b) => (a.start_at || "").localeCompare(b.start_at || ""));
-  // Two-way sync: writing to the phone calendar when it is the target.
-  if (payload.calendar_id === "cal_device" && deviceCalendarReady()) {
+  // 「我的日历」的日程同时镜像到手机系统日历，这样系统日历和通知栏里都能看到；
+  // 应用仍然保存自己的字段（工作区、优先级、提醒等），以应用为准。
+  if (deviceCalendarReady()) {
     const start = parseDate(event.start_at);
     const end = parseDate(event.end_at);
     if (start && end) {
       try {
-        event.eventId = writeDeviceCalendar({
+        const mirrored = writeDeviceCalendarDetailed({
           title: event.title,
           description: event.description,
           location: event.location,
           start,
           end,
           allDay: event.all_day,
-          reminderMinutes: event.reminder_minutes,
+          reminderMinutes: Number(event.reminder_minutes) < 0 ? -1 : event.reminder_minutes,
+          calendarId: deviceCalendarTarget(),
         });
-      } catch {
-        event.eventId = null;
+        event.eventId = mirrored.eventId;
+        event.deviceCalendarId = mirrored.calendarId || 0;
+        event.deviceCalendarName = mirrored.calendarName || "手机日历";
+      } catch (err) {
+        // Keep the local event, but tell the user why the phone calendar is empty.
+        event.warning = `已保存到「我的日历」，但没写入手机系统日历：${err.message}`;
+        state.deviceCalendarError = event.warning;
       }
     }
   }
   saveLocal();
   scheduleReminder(event);
+  refreshDeviceCalendar({ silent: true });
   emit("events");
   return event;
 }
@@ -675,10 +732,46 @@ export function deviceCalendars() {
   }
 }
 
+/** Write target inside the phone: the picked calendar, else Android's default. */
+export function deviceCalendarTarget() {
+  const saved = Number(state.data?.settings?.device_calendar_id) || 0;
+  if (saved > 0) return saved;
+  return preferredCalendarId();
+}
+
+export function setDeviceCalendarTarget(calendarId) {
+  const id = Number(calendarId) || 0;
+  state.data.settings = { ...state.data.settings, device_calendar_id: id };
+  setPreferredCalendarId(id);
+  saveLocal();
+  emit("settings");
+  return id;
+}
+
+/** Calendar name for the current target, for user-facing confirmations. */
+export function deviceCalendarTargetName() {
+  const id = deviceCalendarTarget();
+  const found = deviceCalendars().find((c) => Number(c.id) === id);
+  return found?.name || "手机日历";
+}
+
+/** Switches still blocking reminders / installs (OEM battery savers etc.). */
+export function systemSettingsStatus() {
+  return systemStatus();
+}
+
+export function deviceModelInfo() {
+  return deviceInfo();
+}
+
+export function openSettingPage(which) {
+  return openSystemSetting(which);
+}
+
 export function refreshDeviceCalendar({ silent = true } = {}) {
   if (!deviceCalendarReady()) {
     state.deviceEvents = [];
-    return;
+    return [];
   }
   try {
     const from = new Date();
@@ -691,6 +784,7 @@ export function refreshDeviceCalendar({ silent = true } = {}) {
     state.deviceCalendarError = null;
     state.deviceSyncAt = ymdhm(new Date());
     if (!silent) emit("device-calendar");
+    return state.deviceEvents;
   } catch (err) {
     state.deviceEvents = [];
     state.deviceCalendarError = err.message || "读取手机日历失败";
@@ -698,14 +792,35 @@ export function refreshDeviceCalendar({ silent = true } = {}) {
       toast(state.deviceCalendarError, { type: "err" });
       emit("device-calendar");
     }
+    return [];
   }
+}
+
+/**
+ * Manual sync with visible feedback: the button shows a busy state, the result
+ * comes back as a toast. Returns { ok, count, error }.
+ */
+export async function syncDeviceCalendar() {
+  if (!isNative()) {
+    return { ok: false, error: "此功能仅在手机 App 中可用" };
+  }
+  if (!deviceCalendarReady()) {
+    requestCalendarPermission();
+    return { ok: false, error: "需要先允许日历权限，请在弹出的系统窗口点击「允许」" };
+  }
+  const list = refreshDeviceCalendar({ silent: false });
+  if (state.deviceCalendarError) {
+    return { ok: false, error: state.deviceCalendarError };
+  }
+  emit("device-calendar");
+  return { ok: true, count: list.length };
 }
 
 /** Deletes an event from the system calendar by its provider event id. */
 export function deleteFromDeviceCalendar(eventId) {
   if (!deviceCalendarReady()) return false;
   try {
-    return deleteDeviceCalendar(eventId);
+    return !!deleteDeviceCalendarDetailed(eventId).ok;
   } catch {
     return false;
   }
@@ -718,7 +833,7 @@ export function updateInDeviceCalendar(event) {
   const end = parseDate(event.end_at);
   if (!start || !end) return false;
   try {
-    return updateDeviceCalendar({
+    return !!updateDeviceCalendarDetailed({
       eventId: event.eventId,
       title: event.title,
       description: event.description || "",
@@ -727,53 +842,120 @@ export function updateInDeviceCalendar(event) {
       end,
       allDay: !!event.all_day,
       reminderMinutes: event.reminder_minutes == null ? 10 : Number(event.reminder_minutes),
-    });
-  } catch {
+    }).ok;
+  } catch (err) {
+    state.deviceCalendarError = err.message || "更新手机日历失败";
     return false;
   }
 }
 
-export function saveToDeviceCalendar(payload) {
-  const start = parseDate(payload.start_at);
-  const end = parseDate(payload.end_at);
-  if (!start || !end) throw new Error("时间格式不正确");
-  const eventId = writeDeviceCalendar({
-    title: payload.title,
-    description: payload.description || "",
-    location: payload.location || "",
-    start,
-    end,
-    allDay: !!payload.all_day,
-    reminderMinutes: payload.reminder_minutes == null ? 10 : Number(payload.reminder_minutes),
-  });
-  const local = {
-    ...payload,
-    id: `device_${eventId}`,
-    eventId,
-    source: "device",
-    calendar_id: "cal_device",
-    read_only: false,
-    created_at: ymdhm(new Date()),
-    updated_at: ymdhm(new Date()),
-  };
-  state.deviceEvents = [...state.deviceEvents, local];
-  emit("events");
-  return local;
-}
-
 export function scheduleReminder(ev) {
   if (!isNative()) return false;
+  // -1 means the user explicitly chose 「无提醒」.
+  if (Number(ev.reminder_minutes) < 0) return false;
   const start = parseDate(ev.start_at);
   if (!start) return false;
-  const lead = ev.reminder_minutes == null ? 10 : Number(ev.reminder_minutes);
-  const at = new Date(start.getTime() - lead * 60000);
-  if (at.getTime() <= Date.now()) return false;
-  return scheduleNativeReminder({
+  if (start.getTime() <= Date.now()) return false;
+  const lead = ev.reminder_minutes == null ? Number(settings().notify_lead_minutes ?? 10) : Number(ev.reminder_minutes);
+  let at = new Date(start.getTime() - lead * 60000);
+  // Created closer than the lead time: remind right away instead of silently
+  // skipping, which looked like "提醒没响".
+  if (at.getTime() <= Date.now()) {
+    at = new Date(Date.now() + 5000);
+  }
+  const result = scheduleNativeReminderEx({
     at,
     title: ev.title,
     body: `${ev.start_at.slice(11, 16)} 开始${ev.location ? ` · ${ev.location}` : ""}`,
     id: hashId(ev.id),
   });
+  if (result) {
+    state.reminderInfo = {
+      ok: !!result.ok,
+      exact: result.exact !== false,
+      notifications: result.notifications !== false,
+      pending: result.pending || 0,
+    };
+  }
+  return !!(result && result.ok);
+}
+
+/** Reminders for to-dos: fire at the due time (or a little before). */
+function scheduleTaskReminder(task) {
+  if (!isNative() || !task?.due_at) return false;
+  const due = parseDate(task.due_at);
+  if (!due) return false;
+  const at = new Date(due.getTime());
+  if (at.getTime() <= Date.now()) return false;
+  const result = scheduleNativeReminderEx({
+    at,
+    title: task.title,
+    body: "待办该完成了",
+    id: hashId(`task_${task.id}`),
+  });
+  return !!(result && result.ok);
+}
+
+/**
+ * Re-registers every future reminder. Alarms are dropped on reboot, on app
+ * update and when a Chinese ROM force-stops the app, and events created before
+ * an upgrade never got one — this makes reminders self-healing.
+ */
+export function rescheduleAllReminders() {
+  if (!isNative()) return { count: 0 };
+  const now = Date.now();
+  let count = 0;
+  for (const ev of state.data?.events || []) {
+    if (Number(ev.reminder_minutes) < 0) continue;
+    const start = parseDate(ev.start_at);
+    if (!start) continue;
+    if (start.getTime() <= now) continue;
+    if (scheduleReminder(ev)) count += 1;
+  }
+  for (const task of state.data?.tasks || []) {
+    if (task.status === "done") continue;
+    if (scheduleTaskReminder(task)) count += 1;
+  }
+  state.reminderInfo = { ...(state.reminderInfo || {}), pending: count, scheduled: count };
+  return { count };
+}
+
+/** Reminder health for the settings screen. */
+export function reminderHealth() {
+  return reminderStatus();
+}
+
+/** Fires a test notification 5 秒后 so the user can confirm it works. */
+export function sendTestReminder() {
+  return testReminder();
+}
+
+export function rearmAllReminders() {
+  return rearmReminders();
+}
+
+/** Opens the app's notification-channel page (importance / sound / banner). */
+export function openNotificationChannelPage() {
+  return openNotificationChannel();
+}
+
+/**
+ * Shows a notification in the system tray. Inside the app we go through the
+ * native NotificationManager (same channel as scheduled reminders) instead of
+ * the Web Notifications API, so behaviour is identical whether the app is open
+ * or closed.
+ */
+export function pushSystemNotification(title, body, id) {
+  if (isNative() && notifyNow(title, body, id)) return true;
+  try {
+    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      new Notification(title, { body, tag: String(id || title) });
+      return true;
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
 }
 
 export function cancelReminder(ev) {

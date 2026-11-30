@@ -56,6 +56,121 @@ export function deviceCalendars() {
   }
 }
 
+function callJson(method, arg) {
+  if (!isNative() || typeof native[method] !== "function") {
+    throw new Error("当前环境不支持读写手机日历");
+  }
+  const raw = native[method](arg);
+  let data = null;
+  try {
+    data = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    data = null;
+  }
+  if (!data) throw new Error("手机日历没有返回结果");
+  return data;
+}
+
+/**
+ * Writes an event into the phone calendar. Returns
+ * { ok, eventId, calendarId, calendarName } or throws with the native reason.
+ */
+export function writeDeviceCalendarDetailed({ title, description = "", location = "", start, end, allDay = false, reminderMinutes = 10, calendarId = 0 }) {
+  const data = callJson("writeCalendar", JSON.stringify({
+    title: String(title || ""),
+    description: String(description || ""),
+    location: String(location || ""),
+    start: start.getTime(),
+    end: end.getTime(),
+    allDay: !!allDay,
+    reminderMinutes: Number.isFinite(reminderMinutes) ? reminderMinutes : 10,
+    calendarId: Number(calendarId) || 0,
+  }));
+  if (!data.ok) {
+    const err = new Error(data.message || "写入手机日历失败");
+    err.code = data.error || "write_failed";
+    throw err;
+  }
+  return data;
+}
+
+export function updateDeviceCalendarDetailed({ eventId, title, description = "", location = "", start, end, allDay = false, reminderMinutes = 10 }) {
+  const data = callJson("updateCalendar", JSON.stringify({
+    eventId: Number(eventId) || 0,
+    title: String(title || ""),
+    description: String(description || ""),
+    location: String(location || ""),
+    start: start.getTime(),
+    end: end.getTime(),
+    allDay: !!allDay,
+    reminderMinutes: Number.isFinite(reminderMinutes) ? reminderMinutes : 10,
+  }));
+  if (!data.ok) {
+    const err = new Error(data.message || "更新手机日历失败");
+    err.code = data.error || "update_failed";
+    throw err;
+  }
+  return data;
+}
+
+export function deleteDeviceCalendarDetailed(eventId) {
+  const data = callJson("deleteCalendar", Number(eventId) || 0);
+  if (!data.ok) {
+    const err = new Error(data.message || "删除手机日历日程失败");
+    err.code = data.error || "delete_failed";
+    throw err;
+  }
+  return data;
+}
+
+/** Calendar the user picked for new events (0 = let Android decide). */
+export function preferredCalendarId() {
+  try {
+    if (!isNative() || typeof native.preferredCalendar !== "function") return 0;
+    return Number(native.preferredCalendar()) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setPreferredCalendarId(id) {
+  try {
+    if (!isNative() || typeof native.setPreferredCalendar !== "function") return false;
+    return !!native.setPreferredCalendar(Number(id) || 0);
+  } catch {
+    return false;
+  }
+}
+
+/** Which system switches still block reminders / calendar sync. */
+export function systemStatus() {
+  try {
+    if (!isNative() || typeof native.systemStatus !== "function") return null;
+    return JSON.parse(native.systemStatus() || "null");
+  } catch {
+    return null;
+  }
+}
+
+export function deviceInfo() {
+  try {
+    if (!isNative() || typeof native.deviceInfo !== "function") return null;
+    return JSON.parse(native.deviceInfo() || "null");
+  } catch {
+    return null;
+  }
+}
+
+/** Opens a system screen: exactAlarm | battery | install | notifications | app. */
+export function openSystemSetting(which) {
+  try {
+    if (!isNative() || typeof native.openSystemSetting !== "function") return false;
+    return !!native.openSystemSetting(String(which || "app"));
+  } catch {
+    return false;
+  }
+}
+
 /** Read device-calendar events inside [start, end] as Date objects. */
 export function readDeviceCalendar(start, end) {
   if (!isNative() || typeof native.readCalendar !== "function") return [];
@@ -91,57 +206,77 @@ export function readDeviceCalendar(start, end) {
   }
 }
 
-/** Write an event into the phone calendar. Returns the provider event id. */
-export function writeDeviceCalendar({ title, description = "", location = "", start, end, allDay = false, reminderMinutes = 10 }) {
-  if (!isNative() || typeof native.writeCalendar !== "function") {
-    throw new Error("当前环境不支持写入手机日历");
-  }
-  const id = native.writeCalendar(
-    String(title || ""),
-    String(description || ""),
-    String(location || ""),
-    start.getTime(),
-    end.getTime(),
-    !!allDay,
-    Number.isFinite(reminderMinutes) ? reminderMinutes : 10,
-  );
-  if (id === -2) throw new Error("未授予日历权限");
-  if (id < 0) throw new Error("写入手机日历失败");
-  return id;
-}
-
-/** Updates an existing system-calendar event. Returns true on success. */
-export function updateDeviceCalendar({ eventId, title, description = "", location = "", start, end, allDay = false, reminderMinutes = 10 }) {
-  if (!isNative() || typeof native.updateCalendar !== "function") {
-    throw new Error("当前环境不支持更新手机日历");
-  }
-  const ok = native.updateCalendar(
-    Number(eventId) || 0,
-    String(title || ""),
-    String(description || ""),
-    String(location || ""),
-    start.getTime(),
-    end.getTime(),
-    !!allDay,
-    Number.isFinite(reminderMinutes) ? reminderMinutes : 10,
-  );
-  if (!ok) throw new Error("更新手机日历失败");
-  return ok;
-}
-
-/** Deletes an event from the system calendar. Returns true on success. */
-export function deleteDeviceCalendar(eventId) {
-  if (!isNative() || typeof native.deleteCalendar !== "function") {
-    throw new Error("当前环境不支持删除手机日历事件");
-  }
-  return !!native.deleteCalendar(Number(eventId) || 0);
-}
-
 /** Schedule an exact local reminder; survives the app being closed. */
 export function scheduleNativeReminder({ at, title, body = "", id }) {
   if (!isNative() || typeof native.scheduleReminder !== "function") return false;
   try {
     return !!native.scheduleReminder(at.getTime(), String(title || ""), String(body || ""), Number(id) || 0);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Same as scheduleNativeReminder but reports whether the alarm is exact and
+ * whether notifications are allowed — the UI uses it to explain silence.
+ */
+export function scheduleNativeReminderEx({ at, title, body = "", id }) {
+  if (!isNative()) return null;
+  try {
+    if (typeof native.scheduleReminderEx === "function") {
+      return JSON.parse(native.scheduleReminderEx(at.getTime(), String(title || ""), String(body || ""), Number(id) || 0));
+    }
+    return { ok: scheduleNativeReminder({ at, title, body, id }), exact: true, notifications: true };
+  } catch {
+    return null;
+  }
+}
+
+/** Reminder health: { notifications, exactAlarm, pending }. */
+export function reminderStatus() {
+  if (!isNative() || typeof native.reminderStatus !== "function") return null;
+  try {
+    return JSON.parse(native.reminderStatus() || "null");
+  } catch {
+    return null;
+  }
+}
+
+/** Fires a test notification in 5 seconds. */
+export function testReminder() {
+  if (!isNative() || typeof native.testReminder !== "function") return null;
+  try {
+    return JSON.parse(native.testReminder() || "null");
+  } catch {
+    return null;
+  }
+}
+
+/** Re-arms every stored reminder (after a reboot / update / ROM cleanup). */
+export function rearmReminders() {
+  if (!isNative() || typeof native.rearmReminders !== "function") return null;
+  try {
+    return JSON.parse(native.rearmReminders() || "null");
+  } catch {
+    return null;
+  }
+}
+
+/** Posts a real system notification immediately (used while the app is open). */
+export function notifyNow(title, body, id) {
+  if (!isNative() || typeof native.notifyNow !== "function") return false;
+  try {
+    return !!native.notifyNow(String(title || ""), String(body || ""), Number(id) || 0);
+  } catch {
+    return false;
+  }
+}
+
+/** Opens the app's notification channel page (importance / sound switches). */
+export function openNotificationChannel() {
+  if (!isNative() || typeof native.openNotificationChannel !== "function") return false;
+  try {
+    return !!JSON.parse(native.openNotificationChannel() || "null")?.ok;
   } catch {
     return false;
   }
