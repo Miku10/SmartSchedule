@@ -77,8 +77,13 @@ export function readDeviceCalendar(start, end) {
       start_at: toLocalISO(item.startMillis),
       end_at: toLocalISO(item.endMillis),
       all_day: !!item.allDay,
-      calendar_name: item.calendarName || "系统日历",
+      calendar_id: "cal_device",
+      workspace_id: "ws_personal",
+      calendar_name: item.calendarName || "手机日历",
+      color: item.color ? `#${(Number(item.color) & 0xffffff).toString(16).padStart(6, "0")}` : undefined,
       source: "device",
+      read_only: 0,
+      recurrence: item.rrule ? { freq: "custom", rrule: item.rrule } : null,
     }));
   } catch (err) {
     if (err && err.code) throw err;
@@ -139,6 +144,41 @@ export function scheduleNativeReminder({ at, title, body = "", id }) {
     return !!native.scheduleReminder(at.getTime(), String(title || ""), String(body || ""), Number(id) || 0);
   } catch {
     return false;
+  }
+}
+
+/* --------------------------- durable data store --------------------------- */
+
+/**
+ * Reads the data file kept by the native shell. Returns null in a browser or
+ * when nothing has been written yet.
+ */
+export function readNativeStore() {
+  if (!isNative() || typeof native.readStore !== "function") return null;
+  try {
+    const raw = native.readStore();
+    return raw && raw.trim() ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persists the data file through the native shell. Returns true on success. */
+export function writeNativeStore(text) {
+  if (!isNative() || typeof native.writeStore !== "function") return false;
+  try {
+    return !!native.writeStore(String(text || ""));
+  } catch {
+    return false;
+  }
+}
+
+export function nativeStorePath() {
+  if (!isNative() || typeof native.storePath !== "function") return "";
+  try {
+    return String(native.storePath() || "");
+  } catch {
+    return "";
   }
 }
 

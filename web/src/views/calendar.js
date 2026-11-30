@@ -18,7 +18,7 @@ import {
   ymd,
   ymdhm,
 } from "../utils.js";
-import { eventsForDay, isVisibleEvent, saveLocal, settings, state, workspace, workspaceColor, workspaces, calendars, toggleFilter, updateEvent } from "../store.js";
+import { events, eventsForDay, isVisibleEvent, saveLocal, settings, state, workspace, workspaceColor, workspaces, calendars, toggleFilter, updateEvent } from "../store.js";
 import { layoutDay } from "../layout.js";
 import { openEventEditor } from "../components/eventEditor.js";
 import { openSheet } from "../ui.js";
@@ -291,7 +291,7 @@ export function bindCalendar(root) {
   root.querySelectorAll("[data-event]").forEach((el) => {
     el.addEventListener("click", () => {
       if (el.dataset.suppressClick === "1") return;
-      const ev = window.__state.events.find((e) => e.id === el.dataset.event);
+      const ev = events().find((e) => e.id === el.dataset.event);
       if (ev) openEventEditor({ event: ev });
     });
   });
@@ -393,7 +393,7 @@ function enableDrag(root) {
     let startX = 0;
     let originTop = 0;
     let pph = HOUR_H;
-    const ev = () => window.__state.events.find((e) => e.id === el.dataset.event);
+    const ev = () => events().find((e) => e.id === el.dataset.event);
     const down = (e) => {
       if (e.pointerType === "mouse" && e.button !== 0) return;
       startY = e.clientY;

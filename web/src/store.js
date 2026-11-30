@@ -11,7 +11,10 @@ import {
   deviceCalendars as nativeDeviceCalendars,
   hasCalendarPermission,
   isNative,
+  nativeStorePath,
   readDeviceCalendar,
+  readNativeStore,
+  writeNativeStore,
   writeDeviceCalendar,
   updateDeviceCalendar,
   deleteDeviceCalendar,
@@ -36,6 +39,7 @@ export const state = {
   native: isNative(),
   deviceEvents: [],
   deviceCalendarError: null,
+  deviceSyncAt: null,
 };
 
 function today() {
@@ -46,17 +50,9 @@ function today() {
 
 const KEY = "ssa.v2";
 
-function loadCache() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveCache(data) {
-  const cache = {
+/** Shape written to disk — everything the user cannot afford to lose. */
+function snapshot(data) {
+  return {
     events: data.events || [],
     tasks: data.tasks || [],
     settings: data.settings || {},
@@ -67,8 +63,41 @@ function saveCache(data) {
     user: data.user,
     saved_at: new Date().toISOString(),
   };
+}
+
+function parseCache(raw) {
+  if (!raw) return null;
   try {
-    localStorage.setItem(KEY, JSON.stringify(cache));
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadCache() {
+  let local = null;
+  try {
+    local = parseCache(localStorage.getItem(KEY));
+  } catch {
+    local = null;
+  }
+  // The native file is the durable copy: it survives app updates and any change
+  // of the WebView origin. When both exist, the newer snapshot wins.
+  const nativeCache = parseCache(readNativeStore());
+  if (nativeCache && local) {
+    const a = Date.parse(nativeCache.saved_at || 0) || 0;
+    const b = Date.parse(local.saved_at || 0) || 0;
+    return a >= b ? nativeCache : local;
+  }
+  return nativeCache || local;
+}
+
+function saveCache(data) {
+  const cache = snapshot(data);
+  const text = JSON.stringify(cache);
+  try {
+    localStorage.setItem(KEY, text);
   } catch {
     try {
       cache.events = cache.events.slice(0, 300);
@@ -77,6 +106,8 @@ function saveCache(data) {
       /* give up quietly */
     }
   }
+  // Mirror to the app's private data file so an update can never wipe it.
+  writeNativeStore(text);
 }
 
 function defaultState() {
@@ -135,7 +166,15 @@ export function saveLocal() {
 export function events() {
   const base = state.data?.events || [];
   const device = state.deviceEvents || [];
-  return device.length ? [...base, ...device] : base;
+  if (!device.length) return base;
+  // A phone-calendar event that we already mirror locally would otherwise show
+  // up twice (once from the app, once from the provider).
+  const mirrored = new Set();
+  for (const ev of base) {
+    if (ev.eventId != null) mirrored.add(String(ev.eventId));
+  }
+  const extra = device.filter((d) => d.eventId == null || !mirrored.has(String(d.eventId)));
+  return extra.length ? [...base, ...extra] : base;
 }
 
 export function tasks() {
@@ -172,7 +211,24 @@ export function defaultProvider() {
 }
 
 export function calendars() {
-  return state.data?.calendars || [];
+  const list = state.data?.calendars || [];
+  // The phone's own calendar is a first-class calendar in the app, so the user
+  // can tell "手机日历" apart from "我的日历" and nothing disappears when an
+  // event is moved between them.
+  if (!deviceCalendarReady() || list.some((c) => c.id === "cal_device")) return list;
+  return [
+    ...list,
+    {
+      id: "cal_device",
+      workspace_id: "ws_personal",
+      name: "手机日历",
+      color: "#0f766e",
+      source: "device",
+      readonly: 0,
+      visible: 1,
+      device: true,
+    },
+  ];
 }
 
 export function calendar(id) {
@@ -333,7 +389,16 @@ export function createEvent(payload) {
 
 export function updateEvent(id, payload) {
   const idx = state.data.events.findIndex((e) => e.id === id);
-  if (idx < 0) throw new Error("日程不存在");
+  if (idx < 0) {
+    // Event that lives only in the phone calendar: edit it there directly.
+    const deviceEvent = (state.deviceEvents || []).find((e) => e.id === id);
+    if (!deviceEvent) throw new Error("日程不存在");
+    const merged = { ...deviceEvent, ...payload, id };
+    if (!updateInDeviceCalendar(merged)) throw new Error("更新手机日历失败");
+    refreshDeviceCalendar({ silent: true });
+    emit("events");
+    return merged;
+  }
   const prev = state.data.events[idx];
   state.data.events[idx] = { ...prev, ...payload, id, updated_at: ymdhm(new Date()) };
   state.data.events.sort((a, b) => (a.start_at || "").localeCompare(b.start_at || ""));
@@ -350,7 +415,16 @@ export function updateEvent(id, payload) {
 
 export function deleteEvent(id, scope = "all", occurrence = null) {
   const ev = state.data.events.find((e) => e.id === id);
-  if (!ev) return;
+  if (!ev) {
+    // Event that lives only in the phone calendar: delete it there too.
+    const deviceEvent = (state.deviceEvents || []).find((e) => e.id === id);
+    if (deviceEvent && deviceEvent.eventId != null) {
+      deleteFromDeviceCalendar(deviceEvent.eventId);
+      state.deviceEvents = state.deviceEvents.filter((e) => e.id !== id);
+      emit("events");
+    }
+    return;
+  }
   cancelReminder(ev);
   if (scope === "single" && occurrence && ev) {
     ev.exdates = [...(ev.exdates || []), occurrence.slice(0, 10)];
@@ -490,6 +564,11 @@ export async function requestPlan(payload) {
           { ...local, parsed: parsePromptLocal(payload.prompt), _context_events: events() },
         );
         validateExternalPlan(llmPlan, local);
+        // The model only returns time blocks; carry over the to-dos parsed
+        // locally so AI scheduling always fills both 日程 and 待办.
+        if (!Array.isArray(llmPlan.todos) || !llmPlan.todos.length) {
+          llmPlan.todos = local.todos || [];
+        }
         return llmPlan;
       } catch (err) {
         local.warning = `自定义 AI 调用失败（${String(err.message).slice(0, 120)}），已回退到本地排程引擎`;
@@ -504,8 +583,9 @@ export async function requestPlan(payload) {
   }
 }
 
-export async function applyPlan(planId, blocks) {
+export async function applyPlan(planId, blocks, todos = []) {
   let created = 0;
+  let taskCreated = 0;
   for (const b of blocks) {
     try {
       createEvent({
@@ -522,7 +602,33 @@ export async function applyPlan(planId, blocks) {
       /* skip failed blocks */
     }
   }
-  return { created_count: created, failed_count: blocks.length - created };
+  // The same request usually also produces to-dos; without a due date they are
+  // still useful as a checklist of what the AI understood.
+  for (const t of todos) {
+    if (!t || !t.title) continue;
+    const exists = (state.data.tasks || []).some(
+      (task) => task.title === t.title && (task.due_at || "") === (t.due_at || ""),
+    );
+    if (exists) continue;
+    try {
+      createTask({
+        title: t.title,
+        due_at: t.due_at || null,
+        estimated_minutes: t.estimated_minutes || 30,
+        priority: t.priority || "normal",
+        notes: t.reason || "",
+        workspace_id: t.workspace_id || "ws_personal",
+      });
+      taskCreated += 1;
+    } catch {
+      /* skip failed todos */
+    }
+  }
+  return {
+    created_count: created,
+    task_count: taskCreated,
+    failed_count: blocks.length - created,
+  };
 }
 
 /* ------------------------------ AI provider ops ------------------------------ */
@@ -583,11 +689,15 @@ export function refreshDeviceCalendar({ silent = true } = {}) {
     to.setHours(23, 59, 59, 0);
     state.deviceEvents = readDeviceCalendar(from, to);
     state.deviceCalendarError = null;
+    state.deviceSyncAt = ymdhm(new Date());
     if (!silent) emit("device-calendar");
   } catch (err) {
     state.deviceEvents = [];
     state.deviceCalendarError = err.message || "读取手机日历失败";
-    if (!silent) toast(state.deviceCalendarError, { type: "err" });
+    if (!silent) {
+      toast(state.deviceCalendarError, { type: "err" });
+      emit("device-calendar");
+    }
   }
 }
 

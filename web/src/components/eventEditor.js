@@ -22,23 +22,15 @@ import {
 function writableCalendars(workspaceId) {
   const device = connections().find((c) => c.provider === "device");
   const systemConnected = device?.status === "connected";
-  const list = calendars().filter((c) => {
-    if (c.workspace_id !== workspaceId || c.readonly) return false;
+  return calendars().filter((c) => {
+    if (c.readonly) return false;
+    // The phone calendar belongs to the personal workspace but is offered in
+    // every workspace, exactly like a device account would be.
+    if (c.id === "cal_device") return true;
+    if (c.workspace_id !== workspaceId) return false;
     if (c.source === "system") return systemConnected;
     return true;
   });
-  // Inside the packaged app the phone's own calendar is the primary target.
-  if (nativeAvailable() && deviceCalendarReady()) {
-    list.unshift({
-      id: "cal_device",
-      name: "手机日历",
-      workspace_id: workspaceId,
-      color: "#0f766e",
-      source: "device",
-      readonly: 0,
-    });
-  }
-  return list;
 }
 
 const REMINDERS = [
@@ -248,15 +240,16 @@ export function openEventEditor({ event = null, start = null, onSaved } = {}) {
       root.querySelector('[data-act="close"]')?.addEventListener("click", () => api.close());
 
       root.querySelector('[data-act="more"]')?.addEventListener("click", () => {
+        const onDevice = event.source === "device";
         openSheet({
           title: "更多操作",
           body: `<div class="card" style="padding:6px 14px">
-            <div class="row tap" data-op="duplicate" style="cursor:pointer">${icon("copy", 18)}<div class="grow"><div class="title">复制日程</div></div>${icon("chevron", 16, "chev")}</div>
-            <div class="row tap" data-op="delete-single" style="cursor:pointer">${icon("calendar", 18)}<div class="grow"><div class="title">仅删除本次</div><div class="meta">保留重复系列中的其他安排</div></div>${icon("chevron", 16, "chev")}</div>
-            <div class="row tap" data-op="delete" style="cursor:pointer">${icon("trash", 18)}<div class="grow"><div class="title" style="color:#b42318">删除日程</div></div>${icon("chevron", 16, "chev")}</div>
+            ${onDevice ? "" : `<div class="row tap" data-op="duplicate" style="cursor:pointer">${icon("copy", 18)}<div class="grow"><div class="title">复制日程</div></div>${icon("chevron", 16, "chev")}</div>`}
+            ${onDevice || !event.recurrence ? "" : `<div class="row tap" data-op="delete-single" style="cursor:pointer">${icon("calendar", 18)}<div class="grow"><div class="title">仅删除本次</div><div class="meta">保留重复系列中的其他安排</div></div>${icon("chevron", 16, "chev")}</div>`}
+            <div class="row tap" data-op="delete" style="cursor:pointer">${icon("trash", 18)}<div class="grow"><div class="title" style="color:#b42318">删除日程</div><div class="meta">${onDevice ? "同时从手机系统日历中删除" : ""}</div></div>${icon("chevron", 16, "chev")}</div>
           </div>`,
           onMount(sub) {
-            sub.el.querySelector('[data-op="duplicate"]').addEventListener("click", async () => {
+            sub.el.querySelector('[data-op="duplicate"]')?.addEventListener("click", async () => {
               sub.close();
               try {
                 await duplicateEvent(event.id);
@@ -280,7 +273,7 @@ export function openEventEditor({ event = null, start = null, onSaved } = {}) {
                 toast(err.message, { type: "err" });
               }
             });
-            sub.el.querySelector('[data-op="delete-single"]').addEventListener("click", async () => {
+            sub.el.querySelector('[data-op="delete-single"]')?.addEventListener("click", async () => {
               if (!event.recurrence) {
                 toast("这不是重复日程");
                 return;

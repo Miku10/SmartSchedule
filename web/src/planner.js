@@ -232,7 +232,7 @@ export function splitTasks(prompt) {
 
 /**
  * Parse the user's prompt into tasks. Each task is
- * { title, duration_minutes, priority, deadline, date, window }.
+ * { title, duration_minutes, priority, deadline, date, window, clock }.
  */
 export function parsePrompt(prompt, now = new Date()) {
   const tasks = [];
@@ -243,14 +243,17 @@ export function parsePrompt(prompt, now = new Date()) {
     const duration = parseDurationMinutes(part);
     const recurrence = parseRecurrence(part);
     const date = parseDate(part, now);
+    const clock = parseClock(part.replace(/\d+(?:\.\d+)?\s*(?:个)?\s*(?:小时|钟头|分钟|分)/g, " "));
     const title = cleanupTitle(part);
     tasks.push({
       title,
       duration_minutes: duration || 60,
+      hasDuration: !!duration,
       priority,
       deadline,
       date: date ? date.toISOString().slice(0, 10) : null,
       window,
+      clock,
       recurrence,
       source: part,
     });
@@ -308,12 +311,40 @@ export function buildPlan(prompt, constraints, events, tasks) {
   });
 
   const blocks = [];
+  const todos = [];
   const unscheduled = [];
   const conflicts = [];
 
   for (const task of ordered) {
+    // "16:00 接孩子" style items are fixed appointments: they belong on the
+    // calendar at that exact time, not in the next free slot.
+    if (task.clock) {
+      const day = task.date || rangeStart;
+      const startMin = task.clock[0] * 60 + task.clock[1];
+      const endMin = startMin + task.duration_minutes;
+      blocks.push({
+        title: task.title,
+        start_at: `${day}T${pad2(Math.floor(startMin / 60))}:${pad2(startMin % 60)}`,
+        end_at: `${day}T${pad2(Math.floor(endMin / 60) % 24)}:${pad2(endMin % 60)}`,
+        workspace_id: constraints.workspace_id || "ws_personal",
+        priority: task.priority,
+        kind: "appointment",
+        status: "recommended",
+        reason: "按你指定的时间固定安排",
+      });
+      const key = day;
+      if (!busyByDay[key]) busyByDay[key] = [];
+      busyByDay[key].push([
+        new Date(day + "T00:00:00").getTime() + startMin * 60000,
+        new Date(day + "T00:00:00").getTime() + endMin * 60000,
+      ]);
+      busyByDay[key].sort((a, b) => a[0] - b[0]);
+      continue;
+    }
+
     if (task.duration_minutes > maxMinutes) {
       unscheduled.push({ title: task.title, reason: `任务时长 ${task.duration_minutes} 分钟超出可用工作时段` });
+      todos.push(makeTodo(task, dueAtFor(task, rangeEnd), constraints));
       continue;
     }
     const slot = findSlot(task, busyByDay, rangeStart, rangeEnd, workStart, workEnd, buffer, 120);
@@ -330,16 +361,25 @@ export function buildPlan(prompt, constraints, events, tasks) {
         status: "recommended",
       };
       blocks.push(block);
+      todos.push(makeTodo(task, block.end_at, constraints));
       busyByDay[dayKey(day)].push([start, end]);
       busyByDay[dayKey(day)].sort((a, b) => a[0] - b[0]);
     } else {
       unscheduled.push({ title: task.title, reason: "在所选时间段内没有找到足够长的空闲时段" });
+      // Still captured as a to-do, so nothing the user asked for gets lost.
+      todos.push(makeTodo(task, dueAtFor(task, rangeEnd), constraints));
     }
   }
 
+  const appointments = blocks.filter((b) => b.kind === "appointment").length;
   return {
-    summary: blocks.length ? `已安排 ${blocks.length} 个任务，共 ${blocks.reduce((s, b) => s + (b.duration_minutes || 0), 0)} 分钟。` : "未能在所选范围内安排任何任务。",
+    summary: blocks.length
+      ? `已安排 ${blocks.length} 个日程${appointments ? `（其中 ${appointments} 个按指定时间）` : ""}，并生成 ${todos.length} 个待办。`
+      : todos.length
+        ? `没有找到合适的空闲时段，已把 ${todos.length} 个事项存为待办。`
+        : "未能在所选范围内安排任何任务。",
     blocks,
+    todos,
     unscheduled,
     conflicts,
     source: "local",
@@ -347,6 +387,33 @@ export function buildPlan(prompt, constraints, events, tasks) {
     range_end: rangeEnd,
     tasks_total: parsed.length,
   };
+}
+
+/** To-do镜像: one per item the user described, so it shows up in 待办 too. */
+function makeTodo(task, dueAt, constraints) {
+  return {
+    title: task.title,
+    due_at: dueAt || null,
+    priority: task.priority,
+    estimated_minutes: task.duration_minutes,
+    workspace_id: constraints.workspace_id || "ws_personal",
+    reason: task.source ? task.source.slice(0, 120) : "",
+  };
+}
+
+/** Best-guess deadline for an item: explicit deadline > window end > date. */
+function dueAtFor(task, rangeEnd) {
+  const day = task.date || rangeEnd;
+  if (task.deadline) {
+    return `${day}T${pad2(task.deadline[0])}:${pad2(task.deadline[1])}`;
+  }
+  if (task.window) {
+    return `${day}T${task.window[1]}`;
+  }
+  if (task.date) {
+    return `${task.date}T18:00`;
+  }
+  return null;
 }
 
 export function findSlot(task, busyByDay, rangeStart, rangeEnd, workStart, workEnd, buffer, maxBlockMinutes) {

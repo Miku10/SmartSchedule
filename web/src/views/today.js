@@ -4,6 +4,7 @@ import { icon } from "../icons.js";
 import { escapeHtml, fmtDateCN, fmtDuration, fmtTime, greeting, lunarDate, minutesBetween, minutesOfDay, parseDate, today, ymd, relativeDay } from "../utils.js";
 import { layoutDay } from "../layout.js";
 import {
+  events,
   eventsForDay,
   isVisibleEvent,
   openTasks,
@@ -60,13 +61,14 @@ export function renderToday() {
         `ws-${ws.type}`,
         ev.source === "ai" ? "is-ai" : "",
         ev.source === "system" ? "is-system" : "",
+        ev.source === "device" ? "is-device" : "",
         h <= 28 ? "mini" : h < 54 ? "compact" : "",
       ].join(" ");
       const leftPct = (left / 100).toFixed(4);
       const widthPct = (width / 100).toFixed(4);
       return `<button class="ev-block ${cls}" data-event="${ev.id}" data-instance="${ev.occurrence_start || ev.start_at}"
         style="top:${top}px;height:${h}px;right:auto;left:calc(56px + (100% - 60px) * ${leftPct});width:calc((100% - 60px) * ${widthPct} - 3px)">
-        <div class="ev-time">${fmtTime(ev.start_at)} – ${fmtTime(ev.end_at)}${ev.source === "ai" ? " · AI" : ""}</div>
+        <div class="ev-time">${fmtTime(ev.start_at)} – ${fmtTime(ev.end_at)}${ev.source === "ai" ? " · AI" : ""}${ev.source === "device" ? " · 手机日历" : ""}</div>
         <div class="ev-title">${escapeHtml(ev.title)}</div>
         ${h >= 78 && ev.location ? `<div class="ev-meta">${icon("pin", 10)} ${escapeHtml(ev.location)}</div>` : ""}
       </button>`;
@@ -75,7 +77,7 @@ export function renderToday() {
 
   const allDayHtml = allDay.length
     ? `<div class="wrap" style="margin-bottom:10px">${allDay
-        .map((ev) => `<button class="pill info" data-event="${ev.id}" style="padding:5px 10px;font-size:12px">${icon("sun", 12)} ${escapeHtml(ev.title)}</button>`)
+        .map((ev) => `<button class="pill info" data-event="${ev.id}" style="padding:5px 10px;font-size:12px">${icon("sun", 12)} ${escapeHtml(ev.title)}${ev.source === "device" ? " · 手机日历" : ""}</button>`)
         .join("")}</div>`
     : "";
 
@@ -228,7 +230,9 @@ export function bindToday(root) {
   });
   root.querySelectorAll("[data-event]").forEach((el) => {
     el.addEventListener("click", () => {
-      const ev = window.__state.events.find((e) => e.id === el.dataset.event);
+      // events() also contains the phone-calendar row(s), which are not part of
+      // the local store array.
+      const ev = events().find((e) => e.id === el.dataset.event);
       if (ev) openEventEditor({ event: ev });
     });
   });

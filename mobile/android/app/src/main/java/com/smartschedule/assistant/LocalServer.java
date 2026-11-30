@@ -62,14 +62,34 @@ final class LocalServer {
     private Thread acceptor;
     private volatile boolean running;
 
+    /**
+     * The WebView keys localStorage by origin, so the port must stay the same
+     * across launches and app updates — otherwise every upgrade looks like a
+     * fresh install and the user's data disappears. A short ladder of fixed
+     * ports keeps that stable; the random port is only the last resort.
+     */
+    private static final int[] PORTS = {47821, 47822, 47823, 47824, 0};
+
     LocalServer(Context context) {
         this.context = context.getApplicationContext();
         this.assets = this.context.getAssets();
     }
 
-    /** Binds to 127.0.0.1 on a free port and starts accepting connections. */
+    /** Binds to 127.0.0.1 on a stable port and starts accepting connections. */
     int start() throws IOException {
-        socket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+        IOException last = null;
+        for (int port : PORTS) {
+            try {
+                socket = new ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"));
+                last = null;
+                break;
+            } catch (IOException exc) {
+                last = exc;
+            }
+        }
+        if (socket == null) {
+            throw last == null ? new IOException("no loopback port") : last;
+        }
         running = true;
         acceptor = new Thread(new Runnable() {
             @Override

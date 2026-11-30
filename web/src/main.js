@@ -10,6 +10,7 @@ import {
   today,
 } from "./utils.js";
 import {
+  deviceCalendarReady,
   loadState,
   openTasks,
   refreshDeviceCalendar,
@@ -258,6 +259,12 @@ async function boot() {
   });
   // All data is local — no network dependency, no error path.
   loadState();
+  // Pull the phone calendar in on every launch: this is what makes events
+  // created outside the app show up in the timeline.
+  if (deviceCalendarReady()) {
+    refreshDeviceCalendar({ silent: true });
+    if (state.ready) render();
+  }
   // Refresh device calendar quietly when the app regains focus.
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {

@@ -356,6 +356,7 @@ function openDeviceCalendar() {
     return;
   }
   refreshDeviceCalendar({ silent: false });
+  const localCount = (state.data?.events || []).filter((e) => e.eventId != null).length;
   openSheet({
     title: "手机系统日历",
     body: `
@@ -364,18 +365,19 @@ function openDeviceCalendar() {
           <span class="avatar" style="background:#0f766e;width:34px;height:34px;font-size:13px">${icon("calendar", 17)}</span>
           <div class="grow">
             <div class="title">手机系统日历</div>
-            <div class="meta">${deviceCalendarReady() ? `已授权 · 读取到 ${state.deviceEvents?.length || 0} 个日程` : "需要日历读写权限"}</div>
+            <div class="meta">${deviceCalendarReady() ? `已授权 · 读到 ${state.deviceEvents?.length || 0} 个日程 · 已写入 ${localCount} 个` : "需要日历读写权限"}</div>
           </div>
           <span class="pill ${deviceCalendarReady() ? "ok" : ""}">${deviceCalendarReady() ? "已连接" : "未授权"}</span>
         </div>
+        ${deviceCalendarReady() && state.deviceSyncAt ? `<div class="tiny muted" style="padding:0 4px 8px">上次同步 ${escapeHtml(state.deviceSyncAt)}</div>` : ""}
         ${state.deviceCalendarError ? `<div class="notice danger" style="margin:10px 0">${icon("warning", 15)}<span>${escapeHtml(state.deviceCalendarError)}</span></div>` : ""}
       </div>
       ${deviceCalendarReady()
         ? `<div class="btn-row" style="margin-top:12px">
-             <button class="btn ghost" data-refresh>重新读取</button>
+             <button class="btn ghost" data-refresh>${icon("refresh", 14)} 立即同步</button>
              <button class="btn ghost" data-export>导出 .ics</button>
            </div>
-           <p class="tiny muted" style="margin-top:10px;line-height:1.6">新建日程时把「日历」选为「手机日历」，会直接写入系统日历；系统日历里的日程也会显示在时间线上。</p>`
+           <p class="tiny muted" style="margin-top:10px;line-height:1.6">「手机日历」和「我的日历」是两个独立日历：新建/修改/删除日程时会同步到手机系统日历，系统日历里的日程也会显示在时间线上，并标注「手机日历」。</p>`
         : `<button class="btn primary block" style="margin-top:12px" data-request>授权并读取</button>`}
     `,
     onMount(apiSheet) {
@@ -389,6 +391,7 @@ function openDeviceCalendar() {
         // the device events and re-renders.
         const granted = requestDeviceCalendar();
         if (granted) render();
+        else toast("请在系统弹窗中允许日历权限");
       });
       apiSheet.el.querySelector("[data-refresh]")?.addEventListener("click", () => {
         refreshDeviceCalendar({ silent: false });

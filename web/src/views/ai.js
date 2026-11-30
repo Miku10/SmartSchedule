@@ -62,17 +62,19 @@ function renderPlanArea(plan) {
   }
   const blocks = plan.blocks || [];
   const tasks = blocks.filter((b) => b.kind !== "fixed");
+  const todos = plan.todos || [];
   const total = tasks.reduce((sum, b) => sum + minutesBetween(b.start_at, b.end_at), 0);
   const applied = plan.applied;
   return `
     <div class="section-head">
       <h2>排程方案</h2>
-      <span class="count">${blocks.length} 个时间块</span>
+      <span class="count">${blocks.length} 个日程 · ${todos.length} 个待办</span>
       <button class="more" data-regen>${icon("refresh", 13)} 重新生成</button>
     </div>
     ${plan.warning ? `<div class="notice" style="margin-bottom:10px">${icon("warning", 15)}<span>${escapeHtml(plan.warning)}</span></div>` : ""}
     <div class="summary-strip">
       <div class="cell"><b>${tasks.length}</b><span>可安排任务</span></div>
+      <div class="cell"><b>${todos.length}</b><span>生成待办</span></div>
       <div class="cell"><b>${fmtDuration(total).replace(" ", "")}</b><span>总时长</span></div>
       <div class="cell"><b>${(plan.unscheduled || []).length}</b><span>未排入</span></div>
     </div>
@@ -82,6 +84,15 @@ function renderPlanArea(plan) {
     </div>
     ${(plan.conflicts || []).length ? `<div class="notice danger" style="margin-bottom:10px">${icon("warning", 15)}<div>${plan.conflicts.map((c) => `<div>${escapeHtml(c.title)}：${escapeHtml(c.detail)}</div>`).join("")}</div></div>` : ""}
     ${blocks.map((b, i) => planBlock(b, i, applied)).join("")}
+    ${todos.length
+      ? `<div class="card" style="margin-top:10px">
+          <div class="card-title" style="margin-bottom:8px">同时生成 ${todos.length} 个待办</div>
+          ${todos.map((t) => `<div class="row" style="border:0;padding:6px 0">
+            <span class="avatar" style="background:#334155;width:22px;height:22px;font-size:10px">${icon("check", 11)}</span>
+            <div class="grow"><div class="title" style="font-size:13.5px">${escapeHtml(t.title)}</div><div class="meta">${t.due_at ? `截止 ${escapeHtml(t.due_at.replace("T", " "))}` : "无截止时间"}${t.estimated_minutes ? ` · 预计 ${t.estimated_minutes} 分钟` : ""}</div></div>
+          </div>`).join("")}
+        </div>`
+      : ""}
     ${(plan.unscheduled || []).length
       ? `<div class="card" style="margin-top:10px">
           <div class="card-title" style="margin-bottom:8px">未排入的任务</div>
@@ -246,16 +257,20 @@ export function bindAI(root, opts = {}) {
     const btn = e.currentTarget;
     if (!state.plan) return;
     const blocks = state.plan.blocks.filter((b) => b.kind !== "fixed");
-    if (!blocks.length) {
-      toast("没有可写入的时间块");
+    const todos = state.plan.todos || [];
+    if (!blocks.length && !todos.length) {
+      toast("没有可写入的内容");
       return;
     }
     const restore = busyButton(btn, "写入中");
     try {
-      const res = await applyPlan(state.plan.id, blocks);
+      const res = await applyPlan(state.plan.id, blocks, todos);
       state.plan.applied = true;
       state.plan.appliedResult = res;
-      toast(`已写入 ${res.created_count} 个日程${res.failed_count ? `，${res.failed_count} 个失败` : ""}`, { type: res.failed_count ? "err" : "ok", action: "查看日历", onAction: () => window.__navigate("calendar") });
+      const parts = [];
+      if (res.created_count) parts.push(`${res.created_count} 个日程`);
+      if (res.task_count) parts.push(`${res.task_count} 个待办`);
+      toast(`已写入 ${parts.join("、") || "0 项"}${res.failed_count ? `，${res.failed_count} 个失败` : ""}`, { type: res.failed_count ? "err" : "ok", action: "查看日历", onAction: () => window.__navigate("calendar") });
       window.__rerender();
     } catch (err) {
       restore();

@@ -6,17 +6,96 @@ import android.webkit.JavascriptInterface;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+
 /**
  * Small JS bridge. Only two things need native help:
  *   1. exact local reminders (web timers die when the app is backgrounded)
  *   2. reading/writing the phone's system calendar (browsers have no such API)
+ *
+ * <p>It also owns a plain JSON file with all personal data, so an app update
+ * (or a changed loopback port, which changes the WebView origin and therefore
+ * its localStorage) can never wipe the user's schedule.
  */
 public class NativeBridge {
+
+    private static final String STORE_FILE = "smart-schedule-store.json";
 
     private final Context context;
 
     public NativeBridge(Context context) {
         this.context = context;
+    }
+
+    /** Reads the persisted data file; empty string when nothing is stored yet. */
+    @JavascriptInterface
+    public String readStore() {
+        File file = new File(context.getFilesDir(), STORE_FILE);
+        if (!file.isFile()) {
+            return "";
+        }
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(file);
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int read;
+            while ((read = in.read(chunk)) > 0) {
+                buffer.write(chunk, 0, read);
+            }
+            return new String(buffer.toByteArray(), "UTF-8");
+        } catch (Exception exc) {
+            return "";
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /** Writes the data file atomically (temp file + rename). */
+    @JavascriptInterface
+    public boolean writeStore(String json) {
+        if (json == null) {
+            return false;
+        }
+        File target = new File(context.getFilesDir(), STORE_FILE);
+        File temp = new File(context.getFilesDir(), STORE_FILE + ".tmp");
+        Writer writer = null;
+        try {
+            writer = new OutputStreamWriter(new FileOutputStream(temp), "UTF-8");
+            writer.write(json);
+            writer.flush();
+            writer.close();
+            writer = null;
+            if (target.exists() && !target.delete()) {
+                return false;
+            }
+            return temp.renameTo(target);
+        } catch (Exception exc) {
+            return false;
+        } finally {
+            if (writer != null) {
+                try {
+                    writer.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /** Where the data file lives, for diagnostics in the profile screen. */
+    @JavascriptInterface
+    public String storePath() {
+        return new File(context.getFilesDir(), STORE_FILE).getAbsolutePath();
     }
 
     @JavascriptInterface

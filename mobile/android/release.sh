@@ -153,51 +153,89 @@ if [ ! -f "$NOTES_FILE" ]; then
 MD
 fi
 
-api() {
-  local method="$1"; local url="$2"; shift 2
-  curl -sS -X "$method" \
-    -H "Authorization: Bearer $GH_TOKEN" \
-    -H "Accept: application/vnd.github+json" \
-    -H "X-GitHub-Api-Version: 2022-11-28" \
-    "$@" "$url"
-}
+# Publishing is done in one python3 step: find-or-create the release, drop the
+# previous APK asset, then upload the freshly signed one.
+GH_TOKEN="$GH_TOKEN" GH_REPO="$GH_REPO" TAG="$TAG" VERSION_NAME="$VERSION_NAME" \
+APK_PATH="$ROOT/$APK_NAME" NOTES_FILE="$NOTES_FILE" python3 - <<'PY'
+import json, os, sys, time, urllib.error, urllib.request
 
-echo "    checking for existing release $TAG"
-EXISTING=$(api GET "https://api.github.com/repos/$GH_REPO/releases/tags/$TAG" -o /tmp/rel.json -w '%{http_code}')
-if [ "$EXISTING" = "200" ]; then
-  RELEASE_ID=$(grep -o '"id":[0-9]*' /tmp/rel.json | head -1 | cut -d: -f2)
-  echo "    release exists (id=$RELEASE_ID), uploading asset"
-else
-  echo "    creating release $TAG"
-  api POST "https://api.github.com/repos/$GH_REPO/releases" \
-    -d "$(python3 - "$TAG" "$VERSION_NAME" "$NOTES_FILE" <<'PY'
-import json, sys
-tag, name, notes_path = sys.argv[1], sys.argv[2], sys.argv[3]
-body = open(notes_path, encoding="utf-8").read()
-print(json.dumps({"tag_name": tag, "name": f"智能日程助手 {name}", "body": body, "draft": False, "prerelease": False}))
+TOKEN = os.environ["GH_TOKEN"]
+REPO = os.environ["GH_REPO"]
+TAG = os.environ["TAG"]
+VERSION = os.environ["VERSION_NAME"]
+APK = os.environ["APK_PATH"]
+NOTES = os.environ["NOTES_FILE"]
+with open(NOTES, encoding="utf-8") as f:
+    BODY = f.read().strip()
+
+
+def api(method, path, payload=None, raw=None, ctype=None, timeout=600):
+    url = path if path.startswith("http") else f"https://api.github.com/repos/{REPO}/{path}"
+    data = raw if raw is not None else (json.dumps(payload).encode() if payload is not None else None)
+    for attempt in range(5):
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {TOKEN}")
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        req.add_header("User-Agent", "smart-schedule-release")
+        if ctype:
+            req.add_header("Content-Type", ctype)
+        elif data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read().decode()
+                return r.status, (json.loads(body) if body.strip().startswith(("{", "[")) else body)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode()
+            try:
+                return e.code, json.loads(body)
+            except Exception:
+                return e.code, {"raw": body[:400]}
+        except Exception as e:  # transient TLS/network
+            if attempt == 4:
+                return 0, {"error": str(e)}
+            time.sleep(2 * (attempt + 1))
+    return 0, {"error": "unreachable"}
+
+
+status, rel = api("GET", f"releases/tags/{TAG}")
+if status == 200:
+    rel_id = rel["id"]
+    print(f"    release exists (id={rel_id})")
+    if not (rel.get("body") or "").strip():
+        api("PATCH", f"releases/{rel_id}", {"body": BODY})
+else:
+    status, rel = api("POST", "releases", {
+        "tag_name": TAG,
+        "name": f"智能日程助手 {VERSION}",
+        "body": BODY,
+        "draft": False,
+        "prerelease": False,
+    })
+    if status not in (200, 201) or "id" not in rel:
+        print("    failed to create release:", status, rel, file=sys.stderr)
+        sys.exit(1)
+    rel_id = rel["id"]
+    print(f"    created release (id={rel_id})")
+
+for asset in rel.get("assets", []) if isinstance(rel, dict) else []:
+    if asset["name"].endswith(".apk"):
+        api("DELETE", f"releases/{rel_id}/assets/{asset['id']}")
+        print(f"    removed old asset {asset['name']}")
+
+with open(APK, "rb") as f:
+    payload = f.read()
+name = os.path.basename(APK)
+status, asset = api("POST",
+    f"https://uploads.github.com/repos/{REPO}/releases/{rel_id}/assets?name={name}",
+    raw=payload, ctype="application/vnd.android.package-archive")
+if status not in (200, 201) or "browser_download_url" not in asset:
+    print("    asset upload failed:", status, asset, file=sys.stderr)
+    sys.exit(1)
+print(f"    published: {asset['browser_download_url']}")
+print(f"    size: {asset.get('size')}")
+print(f"    release page: https://github.com/{REPO}/releases/tag/{TAG}")
 PY
-)" > /tmp/rel_new.json
-  RELEASE_ID=$(grep -o '"id":[0-9]*' /tmp/rel_new.json | head -1 | cut -d: -f2)
-  if [ -z "$RELEASE_ID" ]; then
-    echo "    failed to create release:" >&2
-    cat /tmp/rel_new.json >&2
-    exit 1
-  fi
-fi
 
-echo "    uploading $APK_NAME"
-UPLOAD_URL="https://uploads.github.com/repos/$GH_REPO/releases/$RELEASE_ID/assets?name=$APK_NAME"
-api POST "$UPLOAD_URL" \
-  -H "Content-Type: application/vnd.android.package-archive" \
-  --data-binary "@$ROOT/$APK_NAME" > /tmp/asset.json
-
-BROWSER_URL=$(grep -o '"browser_download_url":"[^"]*"' /tmp/asset.json | head -1 | cut -d'"' -f4)
-if [ -z "$BROWSER_URL" ]; then
-  echo "    asset upload failed:" >&2
-  cat /tmp/asset.json >&2
-  exit 1
-fi
-
-echo "    published: $BROWSER_URL"
-echo "    release page: https://github.com/$GH_REPO/releases/tag/$TAG"
 echo "==> done: $ROOT/$APK_NAME"
