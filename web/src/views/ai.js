@@ -35,8 +35,9 @@ export function renderAI() {
         <div class="ai-input-foot">
           <button class="icon-btn ghost" data-voice aria-label="语音输入">${icon("mic", 18)}</button>
           <span class="hint">支持“下周三上午”“月底前”“午饭后”等说法</span>
-          <div style="flex:1"></div>
-          <button class="btn primary sm" data-generate>${icon("sparkles", 15)} 生成方案</button>
+        </div>
+        <div class="ai-input-foot" style="border-top:0;padding-top:2px">
+          <button class="btn primary block" data-generate>${icon("sparkles", 15)} 生成方案</button>
         </div>
       </div>
     </div>

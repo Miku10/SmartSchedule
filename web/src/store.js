@@ -13,8 +13,11 @@ import {
   isNative,
   readDeviceCalendar,
   writeDeviceCalendar,
+  updateDeviceCalendar,
+  deleteDeviceCalendar,
   scheduleNativeReminder,
   cancelNativeReminder,
+  requestCalendarPermission,
 } from "./native.js";
 import { buildPlan } from "./planner.js";
 import { requestPlanFromProvider, testProvider } from "./aiClient.js";
@@ -296,11 +299,32 @@ export function createEvent(payload) {
     read_only: 0,
     task_id: payload.task_id,
     exdates: [],
+    eventId: null,
     created_at: ymdhm(new Date()),
     updated_at: ymdhm(new Date()),
   };
   state.data.events.push(event);
   state.data.events.sort((a, b) => (a.start_at || "").localeCompare(b.start_at || ""));
+  // Two-way sync: writing to the phone calendar when it is the target.
+  if (payload.calendar_id === "cal_device" && deviceCalendarReady()) {
+    const start = parseDate(event.start_at);
+    const end = parseDate(event.end_at);
+    if (start && end) {
+      try {
+        event.eventId = writeDeviceCalendar({
+          title: event.title,
+          description: event.description,
+          location: event.location,
+          start,
+          end,
+          allDay: event.all_day,
+          reminderMinutes: event.reminder_minutes,
+        });
+      } catch {
+        event.eventId = null;
+      }
+    }
+  }
   saveLocal();
   scheduleReminder(event);
   emit("events");
@@ -316,6 +340,10 @@ export function updateEvent(id, payload) {
   saveLocal();
   cancelReminder(prev);
   scheduleReminder(state.data.events[idx]);
+  // Two-way sync: push updates back to the system calendar.
+  if (deviceCalendarReady() && state.data.events[idx].eventId) {
+    updateInDeviceCalendar(state.data.events[idx]);
+  }
   emit("events");
   return state.data.events[idx];
 }
@@ -329,6 +357,10 @@ export function deleteEvent(id, scope = "all", occurrence = null) {
     saveLocal();
     emit("events");
     return;
+  }
+  // Two-way sync: delete from the system calendar too.
+  if (deviceCalendarReady() && ev.eventId) {
+    deleteFromDeviceCalendar(ev.eventId);
   }
   state.data.events = state.data.events.filter((e) => e.id !== id);
   saveLocal();
@@ -515,6 +547,20 @@ export function deviceCalendarReady() {
   return isNative() && hasCalendarPermission();
 }
 
+/**
+ * Requests calendar permission and refreshes device events once granted.
+ * Returns true when the permission is (now) granted.
+ */
+export function requestDeviceCalendar() {
+  const already = deviceCalendarReady();
+  if (already) {
+    refreshDeviceCalendar({ silent: false });
+    return true;
+  }
+  requestCalendarPermission();
+  return false;
+}
+
 export function deviceCalendars() {
   try {
     return nativeDeviceCalendars();
@@ -542,6 +588,38 @@ export function refreshDeviceCalendar({ silent = true } = {}) {
     state.deviceEvents = [];
     state.deviceCalendarError = err.message || "读取手机日历失败";
     if (!silent) toast(state.deviceCalendarError, { type: "err" });
+  }
+}
+
+/** Deletes an event from the system calendar by its provider event id. */
+export function deleteFromDeviceCalendar(eventId) {
+  if (!deviceCalendarReady()) return false;
+  try {
+    return deleteDeviceCalendar(eventId);
+  } catch {
+    return false;
+  }
+}
+
+/** Updates an event in the system calendar by its provider event id. */
+export function updateInDeviceCalendar(event) {
+  if (!deviceCalendarReady() || !event.eventId) return false;
+  const start = parseDate(event.start_at);
+  const end = parseDate(event.end_at);
+  if (!start || !end) return false;
+  try {
+    return updateDeviceCalendar({
+      eventId: event.eventId,
+      title: event.title,
+      description: event.description || "",
+      location: event.location || "",
+      start,
+      end,
+      allDay: !!event.all_day,
+      reminderMinutes: event.reminder_minutes == null ? 10 : Number(event.reminder_minutes),
+    });
+  } catch {
+    return false;
   }
 }
 

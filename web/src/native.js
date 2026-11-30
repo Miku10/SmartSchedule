@@ -28,6 +28,22 @@ export function hasCalendarPermission() {
   }
 }
 
+/**
+ * Requests calendar permission through the system dialog. Returns true if
+ * already granted or the request succeeds. The result is also pushed back via
+ * window.__onCalendarPermission(granted) when the dialog closes.
+ */
+export function requestCalendarPermission() {
+  if (!isNative() || typeof native.requestCalendarPermission !== "function") {
+    return hasCalendarPermission();
+  }
+  try {
+    return !!native.requestCalendarPermission();
+  } catch {
+    return false;
+  }
+}
+
 /** List the device calendars (Android provider calendars). */
 export function deviceCalendars() {
   try {
@@ -87,6 +103,33 @@ export function writeDeviceCalendar({ title, description = "", location = "", st
   if (id === -2) throw new Error("未授予日历权限");
   if (id < 0) throw new Error("写入手机日历失败");
   return id;
+}
+
+/** Updates an existing system-calendar event. Returns true on success. */
+export function updateDeviceCalendar({ eventId, title, description = "", location = "", start, end, allDay = false, reminderMinutes = 10 }) {
+  if (!isNative() || typeof native.updateCalendar !== "function") {
+    throw new Error("当前环境不支持更新手机日历");
+  }
+  const ok = native.updateCalendar(
+    Number(eventId) || 0,
+    String(title || ""),
+    String(description || ""),
+    String(location || ""),
+    start.getTime(),
+    end.getTime(),
+    !!allDay,
+    Number.isFinite(reminderMinutes) ? reminderMinutes : 10,
+  );
+  if (!ok) throw new Error("更新手机日历失败");
+  return ok;
+}
+
+/** Deletes an event from the system calendar. Returns true on success. */
+export function deleteDeviceCalendar(eventId) {
+  if (!isNative() || typeof native.deleteCalendar !== "function") {
+    throw new Error("当前环境不支持删除手机日历事件");
+  }
+  return !!native.deleteCalendar(Number(eventId) || 0);
 }
 
 /** Schedule an exact local reminder; survives the app being closed. */

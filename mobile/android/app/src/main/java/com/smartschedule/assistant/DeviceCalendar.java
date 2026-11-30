@@ -147,6 +147,56 @@ final class DeviceCalendar {
         return eventId;
     }
 
+    /** Updates an existing system-calendar event. Returns true on success. */
+    static boolean update(Context context, long eventId, String title, String description, String location,
+                          long startMillis, long endMillis, boolean allDay, int reminderMinutes) {
+        if (!hasPermission(context)) {
+            throw new SecurityException("no calendar permission");
+        }
+        ContentResolver cr = context.getContentResolver();
+        ContentValues values = new ContentValues();
+        values.put(CalendarContract.Events.TITLE, title);
+        values.put(CalendarContract.Events.DESCRIPTION, description == null ? "" : description);
+        values.put(CalendarContract.Events.EVENT_LOCATION, location == null ? "" : location);
+        values.put(CalendarContract.Events.DTSTART, startMillis);
+        values.put(CalendarContract.Events.DTEND, endMillis);
+        values.put(CalendarContract.Events.ALL_DAY, allDay ? 1 : 0);
+        values.put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().getID());
+        Uri uri = Uri.withAppendedPath(CalendarContract.Events.CONTENT_URI, String.valueOf(eventId));
+        int rows = cr.update(uri, values, null);
+        if (rows == 0) {
+            return false;
+        }
+        if (reminderMinutes >= 0) {
+            // clear old reminders then add one
+            ContentValues clear = new ContentValues();
+            clear.putNull(CalendarContract.Reminders.MINUTES);
+            cr.update(
+                    Uri.withAppendedPath(CalendarContract.Reminders.CONTENT_URI, String.valueOf(eventId)),
+                    clear, null, null);
+            ContentValues reminder = new ContentValues();
+            reminder.put(CalendarContract.Reminders.EVENT_ID, eventId);
+            reminder.put(CalendarContract.Reminders.MINUTES, reminderMinutes);
+            reminder.put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT);
+            try {
+                cr.insert(CalendarContract.Reminders.CONTENT_URI, reminder);
+            } catch (Exception ignored) {
+            }
+        }
+        return true;
+    }
+
+    /** Deletes an event from the system calendar. Returns true on success. */
+    static boolean delete(Context context, long eventId) {
+        if (!hasPermission(context)) {
+            throw new SecurityException("no calendar permission");
+        }
+        ContentResolver cr = context.getContentResolver();
+        Uri uri = Uri.withAppendedPath(CalendarContract.Events.CONTENT_URI, String.valueOf(eventId));
+        int rows = cr.delete(uri, null, null);
+        return rows > 0;
+    }
+
     private static long primaryWritableCalendar(Context context) {
         ContentResolver cr = context.getContentResolver();
         String[] projection = {

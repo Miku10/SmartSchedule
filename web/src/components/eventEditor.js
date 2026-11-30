@@ -12,8 +12,6 @@ import {
   deviceCalendarReady,
   duplicateEvent,
   nativeAvailable,
-  saveToDeviceCalendar,
-  scheduleReminder,
   updateEvent,
   workspace,
   workspaceColor,
@@ -337,19 +335,15 @@ export function openEventEditor({ event = null, start = null, onSaved } = {}) {
             const res = await updateEvent(event.id, payload);
             if (res?.warning) toast(res.warning, { type: "err", duration: 5000 });
             else toast("日程已更新", { type: "ok" });
-          } else if (payload.calendar_id === "cal_device") {
-            const saved = saveToDeviceCalendar(payload);
-            scheduleReminder(saved);
-            toast("已写入手机日历", { type: "ok" });
-            api.close();
-            window.__rerender();
-            onSaved?.();
-            return;
           } else {
             const res = await createEvent(payload);
-            if (res?.warning) toast(res.warning, { type: "err", duration: 5000 });
-            else if (payload.calendar_id === "cal_system") toast("已写入系统日历", { type: "ok" });
-            else toast("日程已创建", { type: "ok", action: "查看", onAction: () => {} });
+            if (payload.calendar_id === "cal_device" && res.eventId) {
+              toast("已写入手机日历", { type: "ok" });
+            } else if (payload.calendar_id === "cal_system") {
+              toast("已写入系统日历", { type: "ok" });
+            } else {
+              toast("日程已创建", { type: "ok" });
+            }
           }
           api.close();
           onSaved?.();

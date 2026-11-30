@@ -50,6 +50,7 @@ public class MainActivity extends Activity {
     private WebView web;
     private LinearLayout errorView;
     private static final int REQ_NOTIFICATIONS = 101;
+    private static final int REQ_CALENDAR = 102;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -205,6 +206,14 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Requests calendar read/write permission; returns true if already granted. */
+    void requestCalendarPermission() {
+        if (DeviceCalendar.hasPermission(this)) {
+            return;
+        }
+        requestPermissions(new String[]{Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR}, REQ_CALENDAR);
+    }
+
     // ------------------------------------------------------------- updates
 
     /** Checks GitHub Releases and offers an upgrade when a newer APK exists. */
@@ -336,5 +345,20 @@ public class MainActivity extends Activity {
             web = null;
         }
         super.onDestroy();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_CALENDAR) {
+            return;
+        }
+        boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        // Notify the web layer so it can refresh the calendar immediately.
+        if (web != null) {
+            web.post(() -> web.evaluateJavascript(
+                    "window.__onCalendarPermission(" + granted + ")",
+                    null));
+        }
     }
 }

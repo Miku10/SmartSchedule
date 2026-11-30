@@ -1,0 +1,8 @@
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\tests\debug_stack.py", line 31, in <module>
+    P.build_plan(prompt, {"range_start": "2026-11-29", "range_end": "2026-12-01"}, events, tasks, settings, wss, cals)
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\server\planner.py", line 741, in build_plan
+    slot = place(smaller, cursor)
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\server\planner.py", line 711, in place
+    slot = _find_slot(
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\tests\debug_stack.py", line 16, in find_slot
+    traceback.print_stack()

@@ -11,6 +11,7 @@ import {
   notifications,
   providers,
   refreshDeviceCalendar,
+  requestDeviceCalendar,
   resetAll as resetLocal,
   saveLocal,
   saveSettings,
@@ -65,20 +66,6 @@ export function renderProfile() {
       <button class="icon-btn ghost" data-notifications aria-label="通知" style="position:relative">
         ${icon("bell", 19)}${unread ? `<span class="badge-dot"></span>` : ""}
       </button>
-    </div>
-
-    <div class="section">
-      <div class="section-head"><h2>个人信息</h2></div>
-      <div class="card" style="padding:6px 14px">
-        <div class="row tap" data-act="profile">
-          <span class="avatar" style="background:${escapeHtml(s.avatar_color || "#2b52cc")};width:30px;height:30px;font-size:12px">${escapeHtml(u.initial || "我")}</span>
-          <div class="grow">
-            <div class="title">昵称、邮箱、头像</div>
-            <div class="meta">仅保存在本机 · 不联网</div>
-          </div>
-          ${icon("chevron", 16, "chev")}
-        </div>
-      </div>
     </div>
 
     <div class="section">
@@ -397,8 +384,11 @@ function openDeviceCalendar() {
         openDeviceCalendar();
       };
       apiSheet.el.querySelector("[data-request]")?.addEventListener("click", () => {
-        refreshDeviceCalendar({ silent: false });
-        render();
+        // requestDeviceCalendar triggers the system permission dialog; when it
+        // closes the shell pushes __onCalendarPermission, which refreshes
+        // the device events and re-renders.
+        const granted = requestDeviceCalendar();
+        if (granted) render();
       });
       apiSheet.el.querySelector("[data-refresh]")?.addEventListener("click", () => {
         refreshDeviceCalendar({ silent: false });

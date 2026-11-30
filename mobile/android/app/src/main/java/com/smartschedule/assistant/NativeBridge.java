@@ -96,9 +96,57 @@ public class NativeBridge {
         }
     }
 
+    /** Updates an existing system-calendar event; returns true on success. */
+    @JavascriptInterface
+    public boolean updateCalendar(long eventId, String title, String description, String location,
+                                   long startMillis, long endMillis, boolean allDay, int reminderMinutes) {
+        try {
+            return DeviceCalendar.update(context, eventId, title, description, location,
+                    startMillis, endMillis, allDay, reminderMinutes);
+        } catch (SecurityException exc) {
+            return false;
+        } catch (Exception exc) {
+            return false;
+        }
+    }
+
+    /** Deletes an event from the system calendar; returns true on success. */
+    @JavascriptInterface
+    public boolean deleteCalendar(long eventId) {
+        try {
+            return DeviceCalendar.delete(context, eventId);
+        } catch (SecurityException exc) {
+            return false;
+        } catch (Exception exc) {
+            return false;
+        }
+    }
+
     @JavascriptInterface
     public boolean hasCalendarPermission() {
         return DeviceCalendar.hasPermission(context);
+    }
+
+    /**
+     * Requests calendar read/write permission through the system dialog.
+     * Returns immediately with the current state; the result is pushed back
+     * through window.__onCalendarPermission when the dialog closes.
+     */
+    @JavascriptInterface
+    public boolean requestCalendarPermission() {
+        if (DeviceCalendar.hasPermission(context)) {
+            return true;
+        }
+        final MainActivity activity = MainActivity.instance;
+        if (activity != null) {
+            activity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    activity.requestCalendarPermission();
+                }
+            });
+        }
+        return false;
     }
 
     @JavascriptInterface

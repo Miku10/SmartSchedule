@@ -1,0 +1,7 @@
+Timeout (0:00:05)!
+Thread 0x00001f78 (most recent call first):
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\server\planner.py", line 595 in _find_slot
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\server\planner.py", line 711 in place
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\server\planner.py", line 741 in build_plan
+  File "<string>", line 29 in <module>
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\tests\run_dbg.py", line 4 in <module>

@@ -265,6 +265,11 @@ async function boot() {
       render();
     }
   });
+  // Native shell pushes calendar-permission results here; refresh immediately
+  // so newly-granted permission syncs device events into the app.
+  window.__onCalendarPermission = (granted) => {
+    if (granted) refreshDeviceCalendar({ silent: false });
+  };
   // Local reminder scheduling (device notifications, best-effort).
   setInterval(checkReminders, 60000);
   checkReminders();

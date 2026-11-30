@@ -1,0 +1,14 @@
+Traceback (most recent call last):
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\tests\debug_plan2.py", line 17, in <module>
+    plan = build_plan(prompt, {"range_start": date.today().isoformat(), "range_end": (date.today() + timedelta(days=2)).isoformat()}, events, tasks, settings, wss, cals)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\server\planner.py", line 641, in build_plan
+    instances = expand_events(events, start - timedelta(days=1), end + timedelta(days=1))
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\server\planner.py", line 499, in expand_events
+    if _occurs_on(ev, cursor) and date_key(cursor) not in exdates:
+       ^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\27352\Documents\deepseek-harness\default-workspace\smart-scheduler\server\planner.py", line 450, in _occurs_on
+    freq = rec.get("freq")
+           ^^^^^^^
+AttributeError: 'str' object has no attribute 'get'
